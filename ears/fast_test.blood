@@ -1,0 +1,22 @@
+namespace ears.fast_test
+
+test "ctc_greedy removes blanks and collapses repeats" {
+    // vocab = [0, 1, 2], blank = 3 (stride 4)
+    // frames: 0, 0, 3(blank), 0, 1, 1, 2, 3(blank) -> tokens [0(f=0), 0(f=3), 1(f=4), 2(f=6)]
+    let logits: Vec<f32> = [
+        5.0, 0.0, 0.0, 0.0,
+        4.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 6.0,
+        3.0, 0.0, 0.0, 0.0,
+        0.0, 7.0, 0.0, 0.0,
+        0.0, 6.0, 0.0, 0.0,
+        0.0, 0.0, 8.0, 0.0,
+        0.0, 0.0, 0.0, 9.0,
+    ]
+    let toks = ears.fast.ctc_greedy(logits, 8, 3)
+    assert toks.len() == 4
+    assert toks[0].id == 0u32 && toks[0].frame == 0u64
+    assert toks[1].id == 0u32 && toks[1].frame == 3u64
+    assert toks[2].id == 1u32 && toks[2].frame == 4u64
+    assert toks[3].id == 2u32 && toks[3].frame == 6u64
+}

@@ -29,8 +29,10 @@ pub struct Ear {
 
 pub struct Fast {
     ear: Ear,
-    to_joint: ears.linear.Linear,
-    voice: Decoder,
+    to_joint: Vec<ears.linear.Linear>,
+    voice: Vec<Decoder>,
+    ctc: Vec<ears.linear.Linear>,
+    blank: u64,
     pub pieces: Vec<str>,
 }
 
@@ -495,12 +497,31 @@ pub fn Fast.hear(m: Fast, sound: [f32]) -> Vec<ears.model.Token> needs { ears.ca
     m.written(rows, t)
 }
 
+/// Greedy CTC decoding: removes blanks and collapses repeated adjacent tokens.
+pub fn ctc_greedy(logits: [f32], t: u64, blank: u64) -> Vec<ears.model.Token> {
+    let out: Vec<ears.model.Token> = []
+    let stride = blank + 1
+    let prev = blank
+    for i in 0..t {
+        let id = best_of(logits[i * stride..(i + 1) * stride])
+        if id != blank && id != prev {
+            out.push(ears.model.Token { id: id.to_u32(), frame: i, logp: 0.0 })
+        }
+        prev = id
+    }
+    out
+}
+
 /// The same, once the encoder made `t` rows of the sound.
 pub fn Fast.written(m: Fast, rows: [f32], t: u64) -> Vec<ears.model.Token> needs { std.tasks.Tasks } {
+    if m.ctc.len() > 0 {
+        let logits = m.ctc[0].apply(rows, t)
+        return ctc_greedy(logits, t, m.blank)
+    }
     let out: Vec<ears.model.Token> = []
-    let rows = m.to_joint.apply(rows, t)
-    let s = m.voice
-    let j = m.to_joint.n()
+    let rows = m.to_joint[0].apply(rows, t)
+    let s = m.voice[0]
+    let j = m.to_joint[0].n()
     let h: Vec<Vec<f32>> = []
     let c: Vec<Vec<f32>> = []
     for _ in 0..s.ih.len() {
@@ -696,12 +717,27 @@ pub fn window() -> Vec<f32> {
 /// The model of the GGUF file whose bytes are `b`.
 pub fn Fast.load(g: ears.gguf.Gguf, b: [u8]) -> Fast needs { ears.card.Cards, std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let head = g.word("stt.parakeet.head_kind", "")
-    if head != "tdt" && head != "rnnt" { fail ears.tensors.Wrong { why: "model file: not a transducer known here" } }
+    if head != "tdt" && head != "rnnt" && head != "ctc" { fail ears.tensors.Wrong { why: "model file: not a parakeet head known here" } }
     let ear = Ear.load(g, b, "stt.parakeet.encoder")?
     let d = ear.d
+    let blank = g.setting("tokenizer.ggml.blank_token_id", 1, 1 << 20)?
+    let pieces: Vec<str> = []
+    // what it cannot write is mostly an apostrophe; the pieces between bars are not words
+    for p in g.pieces { pieces.push(if p == "<unk>" { "'" } else if p.starts_with("<|") { "" } else { p.clone() }) }
+    while pieces.len() < blank { pieces.push("") }
+    if head == "ctc" {
+        let ctc = g.linear(b, "ctc.out", blank + 1, d)?
+        return Fast {
+            ear,
+            to_joint: Vec.new(),
+            voice: Vec.new(),
+            ctc: [ctc],
+            blank,
+            pieces,
+        }
+    }
     let dim = g.setting("stt.parakeet.predictor.hidden", 8, 4096)?
     let j = g.setting("stt.parakeet.joint.hidden", 8, 4096)?
-    let blank = g.setting("tokenizer.ggml.blank_token_id", 1, 1 << 20)?
     let long = if head == "tdt" { g.setting("stt.parakeet.joint.num_extra_outputs", 1, 64)? } else { 0 }
     let ih: Vec<ears.linear.Linear> = []
     let hh: Vec<ears.linear.Linear> = []
@@ -714,14 +750,10 @@ pub fn Fast.load(g: ears.gguf.Gguf, b: [u8]) -> Fast needs { ears.card.Cards, st
         ih.push(x)
         hh.push(g.linear(b, "pred.lstm.$l.Wh", 4 * dim, dim)?)
     }
-    let pieces: Vec<str> = []
-    // what it cannot write is mostly an apostrophe; the pieces between bars are not words
-    for p in g.pieces { pieces.push(if p == "<unk>" { "'" } else if p.starts_with("<|") { "" } else { p.clone() }) }
-    while pieces.len() < blank { pieces.push("") }
     Fast {
         ear,
-        to_joint: g.linear(b, "joint.enc", j, d)?,
-        voice: Decoder {
+        to_joint: [g.linear(b, "joint.enc", j, d)?],
+        voice: [Decoder {
             embed: g.rows(b, "pred.embed.weight", blank + 1, dim)?,
             dim,
             ih,
@@ -730,7 +762,9 @@ pub fn Fast.load(g: ears.gguf.Gguf, b: [u8]) -> Fast needs { ears.card.Cards, st
             out: g.linear(b, "joint.out", blank + 1 + long, j)?,
             blank,
             long,
-        },
+        }],
+        ctc: Vec.new(),
+        blank,
         pieces,
     }
 }
