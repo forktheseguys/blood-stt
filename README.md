@@ -13,6 +13,7 @@
   <a href="#use-it"><img alt="Written in Blood" src="https://img.shields.io/badge/written%20in-Blood-B8123A?style=flat-square&labelColor=121214"></a>
   <a href="#five-engines"><img alt="Engines: 5" src="https://img.shields.io/badge/engines-5-B8123A?style=flat-square&labelColor=121214"></a>
   <a href="#use-it"><img alt="Connection: none" src="https://img.shields.io/badge/connection-none-B8123A?style=flat-square&labelColor=121214"></a>
+  <a href="https://ngmisl.github.io/awesome-blood/"><img alt="Listed on Awesome Blood" src="https://img.shields.io/badge/listed%20on-Awesome%20Blood-B8123A?style=flat-square&labelColor=121214"></a>
 </p>
 
 <p align="center">
