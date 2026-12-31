@@ -156,3 +156,108 @@ pub fn sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { ears.tensors.Wr
     }
     fail ears.tensors.Wrong { why: wrong }
 }
+
+/// Scales `x` so its RMS loudness matches `target_db` (dBFS), capping gain at 20x and clipping to [-1, 1].
+pub fn normalize_rms(x: [f32], target_db: f64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(x.len())
+    if x.len() == 0 { return out }
+    let sum: f64 = 0.0
+    for s in x {
+        let v = s.to_f64()
+        sum += v * v
+    }
+    let rms = (sum / x.len().to_f64()).sqrt()
+    if rms < 0.000001 {
+        for s in x { out.push(s) }
+        return out
+    }
+    let target = (target_db * (10.0f64).ln() / 20.0).exp()
+    let raw_gain = target / rms
+    let gain = (if raw_gain > 20.0 { 20.0 } else { raw_gain }).to_f32()
+    for s in x {
+        let v = s * gain
+        out.push(if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v })
+    }
+    out
+}
+
+/// Prepends `n` zero samples in front of `x` to shift convolutional frame boundaries.
+pub fn pad_front(x: [f32], n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n + x.len())
+    for _ in 0..n { out.push(0.0f32) }
+    for s in x { out.push(s) }
+    out
+}
+
+/// Word-level Levenshtein edit distance between `a` and `b`.
+pub fn word_distance(a: [str], b: [str]) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    let dp = Vec.with_capacity<u64>(m + 1)
+    for j in 0..m + 1 { dp.push(j) }
+    for i in 1..n + 1 {
+        let prev = dp[0]
+        dp[0] = i
+        for j in 1..m + 1 {
+            let cur = dp[j]
+            if a[i - 1] == b[j - 1] {
+                dp[j] = prev
+            } else {
+                let ins = dp[j - 1] + 1
+                let del = cur + 1
+                let sub = prev + 1
+                let best = if ins < del { ins } else { del }
+                dp[j] = if sub < best { sub } else { best }
+            }
+            prev = cur
+        }
+    }
+    dp[m]
+}
+
+fn norm_words(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for raw in s.split(" ") {
+        let w = ears.text.norm(raw)
+        if w.len() > 0 { out.push(w) }
+    }
+    out
+}
+
+/// Picks the consensus transcript from multiple offset passes using normalized majority vote
+/// with Minimum Bayes Risk (lowest total word edit distance) as tie-breaker.
+pub fn consensus(cands: [str]) -> str {
+    if cands.len() == 0 { return "" }
+    if cands.len() == 1 { return cands[0].clone() }
+    let norms = Vec.with_capacity<str>(cands.len())
+    let ws = Vec.with_capacity<Vec<str>>(cands.len())
+    for c in cands {
+        let nw = norm_words(c)
+        norms.push(std.text.join(nw, " "))
+        ws.push(nw)
+    }
+    let best_votes: u64 = 0
+    let best_idx: u64 = 0
+    for i in 0..cands.len() {
+        let votes: u64 = 0
+        for j in 0..cands.len() { if norms[i] == norms[j] { votes += 1 } }
+        if votes > best_votes {
+            best_votes = votes
+            best_idx = i
+        }
+    }
+    if best_votes >= 2 { return cands[best_idx].clone() }
+    let best_cost: u64 = 1 << 60
+    let mbr_idx: u64 = 0
+    for i in 0..cands.len() {
+        let cost: u64 = 0
+        for j in 0..cands.len() {
+            if i != j { cost += word_distance(ws[i], ws[j]) }
+        }
+        if cost < best_cost {
+            best_cost = cost
+            mbr_idx = i
+        }
+    }
+    cands[mbr_idx].clone()
+}

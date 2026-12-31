@@ -1,0 +1,39 @@
+namespace ears.voice_test
+
+test "normalize_rms scales quiet signal to target dBFS" {
+    // 0.01 constant signal -> -40 dBFS; normalizing to -20 dBFS (target 0.1) scales by 10x
+    let x = [0.01f32, -0.01f32, 0.01f32, -0.01f32]
+    let y = ears.voice.normalize_rms(x, -20.0)
+    assert y.len() == 4
+    assert (y[0] - 0.1f32).abs() < 0.001f32
+    assert (y[1] + 0.1f32).abs() < 0.001f32
+}
+
+test "normalize_rms preserves silence and clips loud peaks" {
+    let silent = [0.0f32, 0.0f32, 0.0f32]
+    let s_out = ears.voice.normalize_rms(silent, -20.0)
+    assert s_out.len() == 3 && s_out[0] == 0.0f32
+
+    let empty: Vec<f32> = []
+    assert ears.voice.normalize_rms(empty, -20.0).len() == 0
+
+    let loud = [0.9f32, -0.9f32]
+    let l_out = ears.voice.normalize_rms(loud, 6.0)
+    assert l_out[0] <= 1.0f32 && l_out[1] >= -1.0f32
+}
+
+test "pad_front prepends exact zeros" {
+    let x = [0.25f32, -0.5f32]
+    let p = ears.voice.pad_front(x, 3)
+    assert p.len() == 5
+    assert p[0] == 0.0f32 && p[1] == 0.0f32 && p[2] == 0.0f32
+    assert p[3] == 0.25f32 && p[4] == -0.5f32
+}
+
+test "consensus picks majority and uses MBR tie-break" {
+    assert ears.voice.consensus(["take two tablets", "Take two tablets.", "take to tablets"]) == "take two tablets"
+    assert ears.voice.consensus(["take to tablets", "take two tablets", "take two tablets."]) == "take two tablets"
+    // All 3 distinct: middle candidate has edit distance 1 to each neighbor (total 2), others have total 3
+    let mbr = ears.voice.consensus(["alpha beta gamma", "alpha beta delta", "alpha zeta delta"])
+    assert mbr == "alpha beta delta"
+}

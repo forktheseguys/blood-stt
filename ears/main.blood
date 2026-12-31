@@ -221,7 +221,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std
         std.sys.Process.exit(if ok { 0 } else { 1 })
     }
     if a.len() != 3 && !(a.len() == 4 && a[3].starts_with("who=")) {
-        std.sys.Stdio.eprintln("blood-stt <recognizer> <voice detector> <language detector> [who=<model>]\nblood-stt file <recognizer> <voice detector> [language=fr] [who=<model>] <wav>...")
+        std.sys.Stdio.eprintln("blood-stt <recognizer> <voice detector> <language detector> [who=<model>]\nblood-stt file <recognizer> <voice detector> [language=fr] [who=<model>] [rms=-20] [offsets=0,427,853] <wav>...")
         std.sys.Process.exit(2)
     }
     let (m, guesser) = try { provide { std.tasks.PoolTasks, ears.par.Few(4), ears.card.Cards.No } { load(a)? } } catch { e => {
@@ -304,6 +304,9 @@ fn files(a: [str]) needs { ears.card.Cards, std.sys.Fs, std.sys.Stdio, std.tasks
     let m = ears.any.open(a[0], ears.voice.read(a[1])?)?
     let code = ""
     let who: Vec<ears.who.Who> = []
+    let use_rms = false
+    let rms_db: f64 = -20.0
+    let offsets = Vec.new<u64>()
     for f in a[2..] {
         if f.starts_with("language=") {
             code = f.replace("language=", "")
@@ -313,14 +316,42 @@ fn files(a: [str]) needs { ears.card.Cards, std.sys.Fs, std.sys.Stdio, std.tasks
             who = [ears.who.open(f.replace("who=", ""))?]
             continue
         }
-        let x = ears.voice.sound(f)?
+        if f.starts_with("rms=") {
+            let v = f.replace("rms=", "")
+            rms_db = std.num.parse_f64(v) catch { _ => fail ears.tensors.Wrong { why: "$f: rms must be a number (e.g. rms=-20)" } }
+            use_rms = true
+            continue
+        }
+        if f.starts_with("offsets=") {
+            offsets.clear()
+            let list = f.replace("offsets=", "")
+            for part in list.split(",") {
+                if part.len() == 0 { continue }
+                let n = std.num.parse_f64(part) catch { _ => fail ears.tensors.Wrong { why: "$f: offset must be a non-negative integer" } }
+                if n < 0.0 { fail ears.tensors.Wrong { why: "$f: offset must be non-negative" } }
+                offsets.push(n.to_u64())
+            }
+            continue
+        }
+        let raw = ears.voice.sound(f)?
+        let x = if use_rms { ears.voice.normalize_rms(raw, rms_db) } else { raw }
         if who.len() > 0 {
             let room = ears.who.Room.new()
             who[0].hear(mut room, x, true)
             for l in m.lines(x, code, room.chances)? { std.sys.Stdio.write_out("Speaker ${l.who}: ${l.words}\n") catch { _ => return } }
             continue
         }
-        let words = m.words(x, code)?
+        let words = if offsets.len() <= 1 {
+            let shifted = if offsets.len() == 1 && offsets[0] > 0 { ears.voice.pad_front(x, offsets[0]) } else { x }
+            m.words(shifted, code)?
+        } else {
+            let cands = Vec.with_capacity<str>(offsets.len())
+            for off in offsets {
+                let shifted = if off > 0 { ears.voice.pad_front(x, off) } else { x.clone() }
+                cands.push(m.words(shifted, code)?)
+            }
+            ears.voice.consensus(cands)
+        }
         std.sys.Stdio.write_out("$words\n") catch { _ => return }
     }
 }
