@@ -13,6 +13,8 @@ const LEAD: u64 = 12
 /// Silence put before every piece (half a second). Without it, a voice that starts at once loses its
 /// first word, and the model may slip from one language into another.
 const HUSH: u64 = 12
+/// A voice of 4 s in which nothing was understood is heard once more, in two halves.
+const HALVED: u64 = 100
 /// When the voice detector says that a voice starts, and that it ends.
 const HIGH: f32 = 0.5
 const LOW: f32 = 0.35
@@ -198,7 +200,16 @@ fn Large.said_biased(m: Large, x: [f32], speech: [bool], hotwords: [str]) -> Vec
         for ws in heard { for w in ws { first.push(w.clone()) } }
     }
     let holes = ears.whole.skipped(first, speech)
-    let found = std.tasks.par_map_dynamic(holes, m.share(holes.len())) { h => m.piece_biased(x, h.1, h.2, last, hotwords) }
+    let found = std.tasks.par_map_dynamic(holes, m.share(holes.len())) { h =>
+        let ws = m.piece_biased(x, h.1, h.2, last, hotwords)
+        // Parakeet may find no word at all in a clear voice, and find them all once it starts elsewhere
+        if ws.len() == 0 && !m.makes_up() && h.2 - h.1 >= HALVED {
+            let half = ears.whole.middle(speech, h.1, h.2)
+            ws = m.piece_biased(x, h.1, half, last, hotwords)
+            for w in m.piece_biased(x, half, h.2, last, hotwords) { ws.push(w.clone()) }
+        }
+        ws
+    }
     ears.whole.filled(first, holes, found)
 }
 

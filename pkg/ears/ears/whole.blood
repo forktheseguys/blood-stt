@@ -180,6 +180,19 @@ pub fn cut(speech: [bool], a: u64, all: u64, most: u64) -> u64 {
     end
 }
 
+/// The middle of the longest silence around the middle of what goes from frame `a` to `b`, or that middle when nobody stops.
+pub fn middle(speech: [bool], a: u64, b: u64) -> u64 {
+    let long = b - a
+    let at = a + long / 2
+    let best: u64 = 0
+    let run: u64 = 0
+    for i in a + long / 4..a + long * 3 / 4 {
+        run = if speech[i] { 0 } else { run + 1 }
+        if run > best { best = run; at = i + 1 - run / 2 }
+    }
+    at
+}
+
 /// What is said in `x` (16 kHz). `beam`: how many readings are kept at a time, 4 in live voices.
 pub fn words(m: ears.session.Models, x: [f32], lang: u64, beam: u64) -> str needs { std.tasks.Tasks } { written(timed(m, x, lang, beam), m.asr.langs[lang]) }
 
