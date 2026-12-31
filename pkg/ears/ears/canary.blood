@@ -5,20 +5,21 @@ namespace ears.canary
 /// The most pieces it writes for one hearing.
 const MOST: u64 = 448
 
+struct Pen { embed: ears.gguf.Rows, places: Vec<f32>, norm: ears.fast.Norm, writer: ears.writer.Writer, out: ears.linear.Linear }
+
 pub struct Canary {
     ear: ears.fast.Ear,
-    embed: ears.gguf.Rows,
-    places: Vec<f32>,
-    norm: ears.fast.Norm,
-    writer: ears.writer.Writer,
-    out: ears.linear.Linear,
+    /// What writes, by itself; none when the graphics card does.
+    pen: Vec<Pen>,
+    /// How many places it learned.
+    places: u64,
     names: Vec<str>,
     end: u64,
 }
 
-fn Canary.step(m: Canary, id: u64, at: u64, mut desk: ears.writer.Desk) -> Vec<f32> needs { std.tasks.Tasks } {
-    let d = m.ear.d
+fn Pen.step(m: Pen, id: u64, at: u64, mut desk: ears.writer.Desk) -> Vec<f32> needs { std.tasks.Tasks } {
     let x = m.embed.row(id)
+    let d = x.len()
     ears.num.add(mut x, m.places[at * d..(at + 1) * d])
     m.norm.run(mut x)
     m.writer.step(mut desk, x)
@@ -37,29 +38,59 @@ pub fn Canary.knows(m: Canary, language: str) -> bool { m.find("<|$language|>") 
 /// know is taken for English.
 pub fn Canary.hear(m: Canary, x: [f32], language: str) -> str needs { ears.card.Cards, std.tasks.Tasks } {
     if x.len() < 1280 { return "" }
+    if m.together() {
+        let line = ears.line.Line.of([(0u64, x.len())])
+        let all = m.hear_all(x, mut line, [], language)
+        return if all.len() > 0 { all[0].clone() } else { "" }
+    }
     let (rows, t) = m.ear.hear(x)
-    let desk = m.writer.sit(rows, t)
-    let l = if m.knows(language) { language.clone() } else { "en" }
+    let desk = m.pen[0].writer.sit(rows, t)
     let y: Vec<f32> = []
     let at: u64 = 0
-    // its form: the language spoken, the one to write, marks and capitals, numbers in letters, no times, one voice
-    for k in ["<|startofcontext|>", "<|startoftranscript|>", "<|emo:undefined|>", "<|$l|>", "<|$l|>", "<|pnc|>", "<|noitn|>", "<|notimestamp|>", "<|nodiarize|>"] {
-        if m.find(k) is .Some(id) {
-            y = m.step(id, at, mut desk)
-            at += 1
-        }
-    }
-    let said: Vec<u64> = []
-    let most = std.num.min(MOST, m.places.len() / m.ear.d - at)
-    while said.len() < most && !ears.writer.looping(said) {
-        let id = ears.fast.best_of(m.out.apply_one(y))
-        if id == m.end { break }
-        said.push(id)
-        y = m.step(id, at, mut desk)
+    for id in m.told(language) {
+        y = m.pen[0].step(id, at, mut desk)
         at += 1
     }
+    let said: Vec<u64> = []
+    let most = std.num.min(MOST, m.places - at)
+    while said.len() < most && !ears.writer.looping(said) {
+        let id = ears.fast.best_of(m.pen[0].out.apply_one(y))
+        if id == m.end { break }
+        said.push(id)
+        y = m.pen[0].step(id, at, mut desk)
+        at += 1
+    }
+    m.spell(ears.writer.unlooped(said))
+}
+
+/// What it is told before it writes: the language spoken, the one to write, marks and capitals, numbers in
+/// letters, no times, one voice.
+fn Canary.told(m: Canary, language: str) -> Vec<u64> {
+    let l = if m.knows(language) { language.clone() } else { "en" }
+    let out: Vec<u64> = []
+    for k in ["<|startofcontext|>", "<|startoftranscript|>", "<|emo:undefined|>", "<|$l|>", "<|$l|>", "<|pnc|>", "<|noitn|>", "<|notimestamp|>", "<|nodiarize|>"] {
+        if m.find(k) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+/// Does it write several sounds at a time?
+pub fn Canary.together(m: Canary) -> bool { m.pen.len() == 0 }
+
+/// What is said in each part of `x` of the line, on the graphics card; `vad` finds those that are not there yet.
+/// Empty when the card gave up.
+pub fn Canary.hear_all(m: Canary, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], language: str) -> Vec<str> needs { ears.card.Cards, std.tasks.Tasks } {
+    let told = m.told(language)
+    let ask = ears.card.Ask { start: told[0], tongues: false, tongue: .None, task: told[1..].to_vec(), end: m.end, most: MOST, once: true, rest: 0, favour: Vec.new() }
+    let out: Vec<str> = []
+    let .Some(wrote) = ears.card.Cards.write_fast(m.ear.card[0], m.ear, x, mut line, vad, ask) else { return out }
+    for w in wrote { out.push(m.spell(ears.writer.unlooped(w.said))) }
+    out
+}
+
+fn Canary.spell(m: Canary, said: [u64]) -> str {
     let out = ""
-    for id in ears.writer.unlooped(said) { if !m.names[id].starts_with("<") { out.push(m.names[id]) } }
+    for id in said { if !m.names[id].starts_with("<") { out.push(m.names[id]) } }
     std.text.show(out.replace("▁", " ").trim())
 }
 
@@ -74,14 +105,17 @@ pub fn Canary.load(g: ears.gguf.Gguf, b: [u8]) -> Canary needs { ears.card.Cards
     if g.pieces.len() < all { fail ears.tensors.shape() }
     let places = g.setting("stt.canary.decoder.max_position", 16, 4096)?
     let names = ears.writer.Names { own_norm: "norm1", own: "self_attn", cross_norm: "norm2", cross: "cross_attn", out: "o", norm: "norm3", up: "ffn.up", down: "ffn.down" }
-    Canary {
-        ear,
-        embed: g.rows(b, "dec.embed.token.weight", all, d)?,
-        places: g.vec(b, "dec.embed.pos_enc", places * d)?,
-        norm: ears.fast.Norm.load(g, b, "dec.embed.norm", d)?,
-        writer: ears.writer.Writer.load(g, b, "dec.layer", "stt.canary.decoder", "dec.norm", names, d, g.setting("stt.canary.decoder.d_ff", 32, 16384)?, true)?,
-        out: g.linear(b, "dec.head", all, d)?,
-        names: g.pieces.clone(),
-        end: g.setting("tokenizer.ggml.eos_token_id", 1, all - 1)?,
+    let pen: Vec<Pen> = []
+    if ear.card.len() == 0 {
+        pen.push(Pen {
+            embed: g.rows(b, "dec.embed.token.weight", all, d)?,
+            places: g.vec(b, "dec.embed.pos_enc", places * d)?,
+            norm: ears.fast.Norm.load(g, b, "dec.embed.norm", d)?,
+            writer: ears.writer.Writer.load(g, b, "dec.layer", "stt.canary.decoder", "dec.norm", names, d, g.setting("stt.canary.decoder.d_ff", 32, 16384)?, true)?,
+            out: g.linear(b, "dec.head", all, d)?,
+        })
     }
+    let m = Canary { ear, pen, places, names: g.pieces.clone(), end: g.setting("tokenizer.ggml.eos_token_id", 1, all - 1)? }
+    if m.told("en").len() == 0 { fail ears.tensors.Wrong { why: "model file: not a Canary known here" } }
+    m
 }

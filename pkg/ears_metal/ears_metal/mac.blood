@@ -1,5 +1,5 @@
 //! The graphics card of a Mac, called through Metal: the encoders of `ears.fast` and `ears.whisper`, and what writes
-//! the words of the second, computed there. The weights are read where the file is, without a copy; what is
+//! the words of Whisper, Canary and Cohere Transcribe, computed there. The weights are read where the file is, without a copy; what is
 //! computed is in `ears.kernels`.
 namespace ears_metal
 
@@ -72,21 +72,24 @@ pub shareable extern service Metal {
 /// Holds loaded Metal encoders indexed by opaque `ears.card.Card` handles.
 pub struct Pool {
     priv slots: std.sync.Shared<std.sync.Mutex<Vec<Option<MetalCard>>>>,
+    /// The card stopped once before the end.
+    priv tired: std.sync.Shared<std.sync.Mutex<bool>>,
 }
 
 /// Creates an empty Metal card pool.
 pub fn Pool.new() -> Pool {
-    Pool { slots: std.sync.Shared.new_mutex(Vec.new()) }
+    Pool { slots: std.sync.Shared.new_mutex(Vec.new()), tired: std.sync.Shared.new_mutex(false) }
 }
 
 /// Shares this pool handle across tasks/layers.
 pub fn Pool.share(p: Pool) -> Pool {
-    Pool { slots: p.slots.share() }
+    Pool { slots: p.slots.share(), tired: p.tired.share() }
 }
 
 /// Releases the pool handle and frees any remaining Metal cards if this is the final reference.
 pub fn Pool.close(move p: Pool) needs { Metal } {
-    let Pool { slots } = move p
+    let Pool { slots, tired } = move p
+    std.sync.Shared.release_mutex_with(move tired) { move _ => {} }
     std.sync.Shared.release_mutex_with(move slots) { move vec =>
         for i in 0..vec.len() {
             if std.mem.replace(mut vec[i], .None) is .Some(card) {
@@ -95,6 +98,8 @@ pub fn Pool.close(move p: Pool) needs { Metal } {
         }
     }
 }
+
+fn Pool.gave_up(p: Pool) { std.sync.Shared.with_mutex(p.tired) { mut tired => tired = true } }
 
 fn Pool.insert(p: Pool, move card: MetalCard) -> ears.card.Card {
     let id = std.sync.Shared.with_mutex(p.slots) { mut slots =>
@@ -110,7 +115,6 @@ pub layer Mac(move pool: Pool): ears.card.Cards needs { Metal, std.tasks.Tasks }
     defer Pool.close(move pool)
     fn load(g: ears.gguf.Gguf, b: [u8], s: str) -> ears.card.Place {
         if g.path == "" { return ears.card.Place { card: Vec.new(), wrong: "not asked for" } }
-        if g.word("$s.norm", "") == "rms_norm" { return ears.card.Place { card: Vec.new(), wrong: "this model is not written for the graphics card" } }
         // the card reads its kernels while the weights are looked up
         let done = std.tasks.par_map_dynamic([true, false], 1) { kernels => half(kernels, g, b, s) }
         for i in 0u64..2 { if done[i].wrong != "" { return ears.card.Place { card: Vec.new(), wrong: done[i].wrong.clone() } } }
@@ -128,26 +132,24 @@ pub layer Mac(move pool: Pool): ears.card.Cards needs { Metal, std.tasks.Tasks }
                 Option.None<Vec<f32>>
             }
         }
+        if res is .None { pool.gave_up() }
         res
     }
     fn write(m: ears.card.Card, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: ears.card.Ask) -> Option<Vec<ears.card.Wrote>> {
         let res: Option<Vec<ears.card.Wrote>> = std.sync.Shared.with_mutex(pool.slots) { slots =>
-            if m.id < slots.len() {
-                if slots[m.id] is .Some(card) {
-                    if card.part is .Whisper(f) {
-                        if f.pen.len() > 0 { card.write(f, f.pen[0], ear, x, mut line, vad, ask) } else { Option.None<Vec<ears.card.Wrote>> }
-                    } else {
-                        Option.None<Vec<ears.card.Wrote>>
-                    }
-                } else {
-                    Option.None<Vec<ears.card.Wrote>>
-                }
-            } else {
-                Option.None<Vec<ears.card.Wrote>>
-            }
+            if m.id < slots.len() && slots[m.id] is .Some(card) { card.write({ x, n => ear.listen(x, n) }, x, mut line, vad, ask) } else { Option.None<Vec<ears.card.Wrote>> }
         }
+        if res is .None { pool.gave_up() }
         res
     }
+    fn write_fast(m: ears.card.Card, ear: ears.fast.Ear, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: ears.card.Ask) -> Option<Vec<ears.card.Wrote>> {
+        let res: Option<Vec<ears.card.Wrote>> = std.sync.Shared.with_mutex(pool.slots) { slots =>
+            if m.id < slots.len() && slots[m.id] is .Some(card) { card.write({ x, _n => ear.sounds(x) }, x, mut line, vad, ask) } else { Option.None<Vec<ears.card.Wrote>> }
+        }
+        if res is .None { pool.gave_up() }
+        res
+    }
+    fn gave_up() -> bool { std.sync.Shared.with_mutex(pool.tired) { tired => tired } }
     fn free(mut m: ears.card.Card) {
         let taken: Option<MetalCard> = std.sync.Shared.with_mutex(pool.slots) { mut slots =>
             if m.id < slots.len() { std.mem.replace(mut slots[m.id], .None) } else { Option.None<MetalCard> }
@@ -157,7 +159,7 @@ pub layer Mac(move pool: Pool): ears.card.Cards needs { Metal, std.tasks.Tasks }
         }
     }
     fn wrong() -> str {
-        let _ = steps(need(Metal.device(), "no graphics card") catch { e => return e.why }) catch { e => return e.why }
+        let _ = steps(need(Metal.device(), "no graphics card") catch { e => return e.why }, ALL, Vec.filled<bool>(ears_metal.kernels.KINDS.len(), true)) catch { e => return e.why }
         ""
     }
 }
@@ -170,16 +172,45 @@ fn half(kernels: bool, g: ears.gguf.Gguf, b: [u8], s: str) -> Half needs { Metal
     let pool = Metal.enter()
     defer Metal.leave(pool)
     out.wrong = try {
-        if kernels { out.steps = steps(need(Metal.device(), "no graphics card")?)? } else { out.card.push(MetalCard.load(g, b, s)?) }
+        if kernels { out.steps = steps(need(Metal.device(), "no graphics card")?, whose(g, s), kinds(g))? } else { out.card.push(MetalCard.load(g, b, s)?) }
         ""
     } catch { e => e.why }
     out
 }
 
-/// Which of the kernels' steps.
+/// Which of the kernels' steps. The last three are one for each kind of weights, the place of theirs in `KINDS`.
 @derive(Copy)
-enum Step { Bytes, Fours, Sixes, Halves, Floats, Norm, Silu, Add, Gate, Along, Share, First, Second, Turned, Spread, Heed, FewBytes, FewFours, FewSixes, FewHalves, PieceBytes, PieceFours, PieceSixes, PieceHalves, Lay, LookBack, LookSound, Pick, Whole, Taken, Squeeze }
-const STEPS: [str; 31] = ["product_bytes", "product_fours", "product_sixes", "product_halves", "product_floats", "norm", "silu", "add", "gate", "along", "share", "first", "second", "turned", "spread", "heed", "few_bytes", "few_fours", "few_sixes", "few_halves", "piece_bytes", "piece_fours", "piece_sixes", "piece_halves", "lay", "look_back", "look_sound", "pick", "product_whole", "taken", "squeeze"]
+enum Step { Floats, Whole, Norm, Silu, Add, Gate, Along, Share, First, Second, Turned, Spread, Heed, Taken, Lay, LookBack, LookSound, Pick, Squeeze, Sized, Swish, Turn, LookBackWide, LookSoundWide, Product(u64), Few(u64), Piece(u64) }
+
+/// Whose steps: a model asks the card to make ready only its own.
+const PARAKEET: u64 = 1
+const COHERE: u64 = 2
+const WHISPER: u64 = 4
+/// What writes, and with heads of 128 values rather than 64.
+const WRITES: u64 = 8
+const WIDE: u64 = 16
+const ALL: u64 = 31
+const STEPS: [(str, u64); 24] = [
+    ("product_floats", ALL), ("product_whole", COHERE | WHISPER), ("norm", PARAKEET | WHISPER), ("silu", PARAKEET), ("add", PARAKEET | COHERE | WHISPER),
+    ("gate", PARAKEET | COHERE), ("along", PARAKEET | COHERE), ("share", PARAKEET), ("first", PARAKEET | COHERE), ("second", PARAKEET | COHERE), ("turned", PARAKEET | COHERE),
+    ("spread", WHISPER), ("heed", COHERE | WHISPER), ("taken", COHERE | WHISPER), ("lay", WRITES), ("look_back", WHISPER), ("look_sound", WHISPER), ("pick", WRITES), ("squeeze", WRITES),
+    ("sized", COHERE), ("swish", COHERE), ("turn", COHERE), ("look_back_wide", WIDE), ("look_sound_wide", WIDE),
+]
+
+/// Whose steps the model of `g` needs, whose encoder has its settings at `s`.
+fn whose(g: ears.gguf.Gguf, s: str) -> u64 {
+    if s == "stt.whisper.encoder" { return WHISPER | WRITES }
+    if s == "stt.cohere_v2.encoder" { return COHERE | WRITES | WIDE }
+    if s == "stt.canary.encoder" { return PARAKEET | WRITES | WIDE }
+    PARAKEET
+}
+
+/// The kinds of weights its file has.
+fn kinds(g: ears.gguf.Gguf) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for k in ears_metal.kernels.KINDS { out.push(g.has_kind(k.0)) }
+    out
+}
 
 /// Part of what the card can see: a buffer, and where in it.
 @derive(Copy)
@@ -188,6 +219,8 @@ struct At { b: u64, at: u64 }
 /// Weights of the file as they are there: n rows of k, and the floats added to what they give.
 @derive(Copy)
 struct Linear { kind: u64, w: At, row: u64, add: At, n: u64, k: u64 }
+const NOWHERE: At = At { b: 0, at: 0 }
+const NONE: Linear = Linear { kind: 0, w: NOWHERE, row: 0, add: NOWHERE, n: 0, k: 0 }
 
 @derive(Copy)
 struct Forward { norm: At, up: Linear, down: Linear }
@@ -204,7 +237,15 @@ struct Layer {
     norm: At,
 }
 
-/// An encoder on the card.
+/// Two sides of a row, one saying how much of the other goes on.
+@derive(Copy)
+struct Gated { norm: At, gate: Linear, up: Linear, down: Linear }
+
+/// Cohere's: what is looked for and looked at is brought to size 1 (`q_norm`, `k_norm`) and turned by its place.
+@derive(Copy)
+struct Swung { first: Gated, attn: At, q: Linear, k: Linear, v: Linear, q_norm: At, k_norm: At, out: Linear, conv: At, up: Linear, along: At, down: Linear, second: Gated }
+
+/// An encoder on the card, and what writes after it, when the card has it.
 struct MetalCard {
     device: u64,
     queue: u64,
@@ -218,13 +259,19 @@ struct MetalCard {
     heads: u64,
     wide: u64,
     part: Part,
+    pen: Vec<Pen>,
 }
 
 /// Whose encoder it is.
 enum Part { Fast(Fast), Whisper(Whisper) }
 
+/// `layers`, or `swung`; those are turned by `turns`.
 struct Fast {
     layers: Vec<Layer>,
+    swung: Vec<Swung>,
+    turns: At,
+    /// What is below zero is bent between the first steps, rather than cut: 1.
+    bent: u32,
     ch: u64,
     bins: u64,
     sees: u64,
@@ -244,41 +291,53 @@ struct Whisper {
     places: At,
     layers: Vec<Plain>,
     last: At,
-    /// What writes.
-    pen: Vec<Pen>,
 }
 
-/// A layer that writes: it looks at what its voice wrote, then at the sound.
+/// A layer that writes: it looks at what its voice wrote, then at the sound. For Cohere's, `gate` and the norms of what
+/// is looked for and looked at, there then in the sound.
 @derive(Copy)
-struct Writes { own_norm: At, q: Linear, k: Linear, v: Linear, out: Linear, norm: At, sq: Linear, sk: Linear, sv: Linear, sout: Linear, last: At, up: Linear, down: Linear }
+struct Writes { own_norm: At, q: Linear, k: Linear, v: Linear, out: Linear, norm: At, sq: Linear, sk: Linear, sv: Linear, sout: Linear, last: At, up: Linear, down: Linear, gate: Linear, q_norm: At, k_norm: At, sq_norm: At, sk_norm: At }
 
 struct Pen {
     layers: Vec<Writes>,
     last: At,
+    /// The pieces to look up, and to choose from.
     pieces: Linear,
+    head: Linear,
     places: At,
     /// What is taken from each piece, a row for each way to choose: any word, a first word, a language.
     less: At,
+    d: u64,
     heads: u64,
+    /// The heads of what it wrote, each for as many of those that look.
+    few: u64,
     wide: u64,
+    /// Pieces a voice can write, with those it is told before and the steps after its last.
+    room: u64,
+    /// Cohere's: rows brought to size 1 with their mean, places by `turns`.
+    sized: bool,
+    turns: At,
+    /// Between the two halves of a layer: `BENT` or `CUT`.
+    bend: u32,
+    /// Canary brings each piece it looks up to size 1.
+    dress: Option<At>,
+    /// Cohere brings the encoder's rows to its own size.
+    bridge: Option<(At, Linear)>,
 }
-
-
-/// Frames of bands for so many samples, an even number of them: a row for two.
-fn ask_frames(ask: ears.card.Ask, samples: u64) -> u64 { std.num.min(samples / ears.whisper.HOP + ask.rest, ears.whisper.FULL) / 2 * 2 }
-
 
 /// A layer where every row looks at every row, wherever they are.
 @derive(Copy)
 struct Plain { attn: At, q: Linear, k: Linear, v: Linear, out: Linear, norm: At, up: Linear, down: Linear }
 
-/// Voices written at a time, steps told at once, and pieces a voice can write, with those it is told before and
-/// the steps after its last.
+/// Voices written at a time, steps told at once, and pieces a voice can write (`Pen.room`): Whisper, the others.
 const VOICES: u64 = 24
 /// The most of them the kernels have room for.
 const MOST_VOICES: u64 = 64
 const STEPS_AT_ONCE: u64 = 4
 const ROOM: u64 = 256
+const MORE_ROOM: u64 = 512
+/// The most rows of an encoder that are turned by their place.
+const PLACES: u64 = 1024
 /// The most bytes that what voices look at may take.
 const LOOKED: u64 = 800000000
 const NEVER: f32 = -1000000.0
@@ -326,12 +385,12 @@ fn Reading.norm(mut r: Reading, g: ears.gguf.Gguf, b: [u8], k: str, d: u64) -> A
 
 fn Reading.linear(mut r: Reading, g: ears.gguf.Gguf, b: [u8], k: str, n: u64, wide: u64) -> Linear fails { ears.tensors.Wrong } {
     let (at, kind) = g.find(b, "$k.weight", n * wide)?
-    let row = if kind == ears.gguf.F32 { wide } else if kind == ears.gguf.F16 { wide * 2 } else if kind == ears.gguf.Q8 { wide / 32 * 34 } else if kind == ears.gguf.Q4K { wide / 256 * 144 } else if kind == ears.gguf.Q6K { wide / 256 * 210 } else {
-        fail wrong("model file: $k has weights the graphics card is not used for")
-    }
+    let (run, bytes) = ears.gguf.runs(kind)
+    // a weight's row is counted in floats when they are floats, in bytes otherwise
+    let row = if kind == ears.gguf.F32 { wide } else { wide / run * bytes }
     // the card reads nothing across two of its words; files of whisper.cpp do not see to it
     if wide % 32 != 0 { fail wrong("model file: $k has an unexpected shape") }
-    let at = r.moved(at, n * row)
+    let at = r.moved(at, n * wide / run * bytes)
     let add = if g.has("$k.bias") { g.vec(b, "$k.bias", n)? } else { Vec.filled<f32>(n, 0.0) }
     Linear { kind, w: At { b: r.file, at }, row, add: r.keep(add), n, k: wide }
 }
@@ -340,13 +399,49 @@ fn Reading.forward(mut r: Reading, g: ears.gguf.Gguf, b: [u8], k: str, n: str, d
     Forward { norm: r.norm(g, b, "$k.norm_ff$n", d)?, up: r.linear(g, b, "$k.ff$n.linear1", wide, d)?, down: r.linear(g, b, "$k.ff$n.linear2", d, wide)? }
 }
 
+/// The weights that scale rows of `d` brought to size 1.
+fn Reading.size(mut r: Reading, g: ears.gguf.Gguf, b: [u8], k: str, d: u64) -> At fails { ears.tensors.Wrong } {
+    if g.has("$k.bias") { fail ears.tensors.shape() }
+    r.keep(g.vec(b, "$k.weight", d)?)
+}
+
+fn Reading.gated(mut r: Reading, g: ears.gguf.Gguf, b: [u8], k: str, n: str, d: u64, wide: u64) -> Gated fails { ears.tensors.Wrong } {
+    Gated { norm: r.size(g, b, "$k.norm_ff$n", d)?, gate: r.linear(g, b, "$k.ff$n.gate_proj", wide, d)?, up: r.linear(g, b, "$k.ff$n.up_proj", wide, d)?, down: r.linear(g, b, "$k.ff$n.down_proj", d, wide)? }
+}
+
+/// The convolution of a layer along the frames: what it adds, then its weights.
+fn Reading.along(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, k: str, d: u64) -> At fails { ears.tensors.Wrong } {
+    let (w, shift) = ears.fast.along(g, b, k, d, g.setting("$s.conv_kernel", 1, 63)?)?
+    shift.append_move(w)
+    r.keep(shift)
+}
+
+fn Reading.swung(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, l: u64, d: u64, e: u64) -> Swung fails { ears.tensors.Wrong } {
+    let k = "enc.blocks.$l"
+    let wide = g.setting("$s.d_ff", 8, 16384)?
+    if g.has("$k.attn.linear_q.bias") || g.has("$k.norm_out.weight") { fail wrong("this model is not written for the graphics card") }
+    Swung {
+        first: r.gated(g, b, k, "1", d, wide)?,
+        attn: r.size(g, b, "$k.norm_attn", d)?,
+        q: r.linear(g, b, "$k.attn.linear_q", d, d)?,
+        k: r.linear(g, b, "$k.attn.linear_k", d, d)?,
+        v: r.linear(g, b, "$k.attn.linear_v", d, d)?,
+        q_norm: r.size(g, b, "$k.attn.q_norm", e)?,
+        k_norm: r.size(g, b, "$k.attn.k_norm", e)?,
+        out: r.linear(g, b, "$k.attn.linear_out", d, d)?,
+        conv: r.size(g, b, "$k.norm_conv", d)?,
+        up: r.linear(g, b, "$k.conv.pointwise1", 2 * d, d)?,
+        along: r.along(g, b, s, k, d)?,
+        down: r.linear(g, b, "$k.conv.pointwise2", d, d)?,
+        second: r.gated(g, b, k, "2", d, wide)?,
+    }
+}
+
 fn Reading.layer(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, l: u64, d: u64) -> Layer fails { ears.tensors.Wrong } {
     let k = "enc.blocks.$l"
     let wide = g.setting("$s.d_ff", 8, 16384)?
     let lean = g.vec(b, "$k.attn.pos_bias_u", d)?
     lean.append_move(g.vec(b, "$k.attn.pos_bias_v", d)?)
-    let (w, shift) = ears.fast.along(g, b, k, d, g.setting("$s.conv_kernel", 1, 63)?)?
-    shift.append_move(w)
     Layer {
         first: r.forward(g, b, k, "1", d, wide)?,
         attn: r.norm(g, b, "$k.norm_attn", d)?,
@@ -358,7 +453,7 @@ fn Reading.layer(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, l: u64, d: 
         lean: r.keep(lean),
         conv: r.norm(g, b, "$k.norm_conv", d)?,
         up: r.linear(g, b, "$k.conv.pointwise1", 2 * d, d)?,
-        along: r.keep(shift),
+        along: r.along(g, b, s, k, d)?,
         down: r.linear(g, b, "$k.conv.pointwise2", d, d)?,
         second: r.forward(g, b, k, "2", d, wide)?,
         norm: r.norm(g, b, "$k.norm_out", d)?,
@@ -398,7 +493,6 @@ fn Reading.whisper(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, d: u64, w
         places: r.keep(g.vec(b, "enc.pos_emb.weight", g.setting("$s.max_source_positions", 1, 1 << 16)? * d)?),
         layers,
         last: r.norm(g, b, "enc.final_norm", d)?,
-        pen: [r.pen(g, b, d)?],
     }
 }
 
@@ -424,6 +518,11 @@ fn Reading.pen(mut r: Reading, g: ears.gguf.Gguf, b: [u8], d: u64) -> Pen fails 
             last: r.norm(g, b, "$k.norm_ffn", d)?,
             up: r.linear(g, b, "$k.ffn.fc1", wide, d)?,
             down: r.linear(g, b, "$k.ffn.fc2", d, wide)?,
+            gate: NONE,
+            q_norm: NOWHERE,
+            k_norm: NOWHERE,
+            sq_norm: NOWHERE,
+            sk_norm: NOWHERE,
         })
     }
     let all = g.setting("$s.vocab_size", 1000, 1 << 20)?
@@ -435,14 +534,131 @@ fn Reading.pen(mut r: Reading, g: ears.gguf.Gguf, b: [u8], d: u64) -> Pen fails 
         for k in end + 1..all { less[w * all + k] = NEVER }
     }
     for k in g.lists.get("stt.whisper.begin_suppress_tokens") ?? [] { if k < all { less[all + k] = NEVER } }
-    let tongues = ears.whisper.tongues(g, end + 1, all)
+    let tongues = ears.whisper.tongues(g, end + 2, all)
     for k in 0..all { if k < end + 2 || k >= end + 2 + tongues { less[2 * all + k] = NEVER } }
-    Pen { layers, last: r.norm(g, b, "dec.final_norm", d)?, pieces: r.linear(g, b, "dec.token_embd", all, d)?, places: r.keep(g.vec(b, "dec.pos_emb.weight", after * d)?), less: r.keep(less), heads, wide }
+    let pieces = r.linear(g, b, "dec.token_embd", all, d)?
+    Pen { layers, last: r.norm(g, b, "dec.final_norm", d)?, pieces, head: pieces, places: r.keep(g.vec(b, "dec.pos_emb.weight", after * d)?), less: r.keep(less), d, heads, few: heads, wide, room: ROOM, sized: false, turns: NOWHERE, bend: BENT, dress: .None, bridge: .None }
+}
+
+/// Canary's.
+fn Reading.pen_canary(mut r: Reading, g: ears.gguf.Gguf, b: [u8], d: u64) -> Pen fails { ears.tensors.Wrong } {
+    let s = "stt.canary.decoder"
+    let heads = g.setting("$s.n_heads", 1, 64)?
+    let wide = g.setting("$s.d_ff", 32, 16384)?
+    let after = g.setting("$s.max_position", MORE_ROOM, 4096)?
+    let all = g.setting("$s.vocab_size", 100, 1 << 20)?
+    if g.setting("$s.d_model", 32, 4096)? != d || d != heads * 128 { fail ears.tensors.shape() }
+    let layers: Vec<Writes> = []
+    for l in 0..g.setting("$s.n_layers", 1, 128)? {
+        let k = "dec.layer.$l"
+        layers.push(Writes {
+            own_norm: r.norm(g, b, "$k.norm1", d)?,
+            q: r.linear(g, b, "$k.self_attn.q", d, d)?,
+            k: r.linear(g, b, "$k.self_attn.k", d, d)?,
+            v: r.linear(g, b, "$k.self_attn.v", d, d)?,
+            out: r.linear(g, b, "$k.self_attn.o", d, d)?,
+            norm: r.norm(g, b, "$k.norm2", d)?,
+            sq: r.linear(g, b, "$k.cross_attn.q", d, d)?,
+            sk: r.linear(g, b, "$k.cross_attn.k", d, d)?,
+            sv: r.linear(g, b, "$k.cross_attn.v", d, d)?,
+            sout: r.linear(g, b, "$k.cross_attn.o", d, d)?,
+            last: r.norm(g, b, "$k.norm3", d)?,
+            up: r.linear(g, b, "$k.ffn.up", wide, d)?,
+            down: r.linear(g, b, "$k.ffn.down", d, wide)?,
+            gate: NONE,
+            q_norm: NOWHERE,
+            k_norm: NOWHERE,
+            sq_norm: NOWHERE,
+            sk_norm: NOWHERE,
+        })
+    }
+    Pen {
+        layers,
+        last: r.norm(g, b, "dec.norm", d)?,
+        pieces: r.linear(g, b, "dec.embed.token", all, d)?,
+        head: r.linear(g, b, "dec.head", all, d)?,
+        places: r.keep(g.vec(b, "dec.embed.pos_enc", after * d)?),
+        less: r.keep(Vec.filled<f32>(3 * all, 0.0)),
+        d,
+        heads,
+        few: heads,
+        wide,
+        room: MORE_ROOM,
+        sized: false,
+        turns: NOWHERE,
+        bend: CUT,
+        dress: .Some(r.norm(g, b, "dec.embed.norm", d)?),
+        bridge: .None,
+    }
+}
+
+/// Cohere Transcribe's, after an encoder with rows of `from`.
+fn Reading.pen_cohere(mut r: Reading, g: ears.gguf.Gguf, b: [u8], from: u64) -> Pen fails { ears.tensors.Wrong } {
+    let s = "stt.cohere_v2.decoder"
+    let d = g.setting("$s.d_model", 32, 4096)?
+    let heads = g.setting("$s.n_heads", 1, 64)?
+    let few = g.setting("$s.n_kv_heads", 1, heads)?
+    let e = g.setting("$s.head_dim", 8, 1024)?
+    let wide = g.setting("$s.d_ff", 32, 16384)?
+    let all = g.setting("$s.vocab_size", 100, 1 << 20)?
+    if e != 128 || d != heads * e || heads % few != 0 || g.setting("$s.cross_n_heads", 1, 64)? != heads { fail ears.tensors.shape() }
+    let layers: Vec<Writes> = []
+    for l in 0..g.setting("$s.n_layers", 1, 128)? {
+        let k = "dec.blocks.$l"
+        if g.has("$k.self_attn.k.bias") || g.has("$k.cross_attn.k.bias") { fail wrong("this model is not written for the graphics card") }
+        layers.push(Writes {
+            own_norm: r.size(g, b, "$k.norm_self", d)?,
+            q: r.linear(g, b, "$k.self_attn.q", d, d)?,
+            k: r.linear(g, b, "$k.self_attn.k", few * e, d)?,
+            v: r.linear(g, b, "$k.self_attn.v", few * e, d)?,
+            out: r.linear(g, b, "$k.self_attn.out", d, d)?,
+            norm: r.size(g, b, "$k.norm_cross", d)?,
+            sq: r.linear(g, b, "$k.cross_attn.q", d, d)?,
+            sk: r.linear(g, b, "$k.cross_attn.k", d, d)?,
+            sv: r.linear(g, b, "$k.cross_attn.v", d, d)?,
+            sout: r.linear(g, b, "$k.cross_attn.out", d, d)?,
+            last: r.size(g, b, "$k.norm_ff", d)?,
+            up: r.linear(g, b, "$k.ffn.up_proj", wide, d)?,
+            down: r.linear(g, b, "$k.ffn.down_proj", d, wide)?,
+            gate: r.linear(g, b, "$k.ffn.gate_proj", wide, d)?,
+            q_norm: r.size(g, b, "$k.self_attn.q_norm", e)?,
+            k_norm: r.size(g, b, "$k.self_attn.k_norm", e)?,
+            sq_norm: r.size(g, b, "$k.cross_attn.q_norm", e)?,
+            sk_norm: r.size(g, b, "$k.cross_attn.k_norm", e)?,
+        })
+    }
+    let pieces = r.linear(g, b, "dec.embed.token", all, d)?
+    Pen {
+        layers,
+        last: r.size(g, b, "dec.final_norm", d)?,
+        pieces,
+        head: pieces,
+        places: r.keep([0.0f32; 4]),
+        less: r.keep(Vec.filled<f32>(3 * all, 0.0)),
+        d,
+        heads,
+        few,
+        wide,
+        room: MORE_ROOM,
+        sized: true,
+        turns: r.keep(ears.fast.turns(0, MORE_ROOM, e)),
+        bend: BENT,
+        dress: .None,
+        bridge: .Some((r.size(g, b, "enc.final_norm", from)?, r.linear(g, b, "enc_dec_proj", d, from)?)),
+    }
 }
 
 fn Reading.fast(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, d: u64) -> Fast fails { ears.tensors.Wrong } {
     let layers: Vec<Layer> = []
-    for l in 0..g.setting("$s.n_layers", 1, 128)? { layers.push(r.layer(g, b, s, l, d)?) }
+    let swung: Vec<Swung> = []
+    let turns = NOWHERE
+    let many = g.setting("$s.n_layers", 1, 128)?
+    if g.word("$s.norm", "") == "rms_norm" {
+        let e = d / g.setting("$s.n_heads", 1, 64)?
+        if e % 32 != 0 { fail ears.tensors.shape() }
+        for l in 0..many { swung.push(r.swung(g, b, s, l, d, e)?) }
+        turns = r.keep(ears.fast.turns(0, PLACES, e))
+    } else { for l in 0..many { layers.push(r.layer(g, b, s, l, d)?) } }
     let e = "enc.pre_encode"
     let ch = g.setting("$s.subsampling_channels", 8, 4096)?
     let bins = g.setting("stt.frontend.num_mels", 8, 512)?
@@ -461,6 +677,9 @@ fn Reading.fast(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, d: u64) -> F
     let out = r.linear(g, b, "$e.out", d, ch * (bins / 8))?
     Fast {
         layers,
+        swung,
+        turns,
+        bent: if g.word("$s.subsampling_act", "relu") == "silu" { 1 } else { 0 },
         ch,
         bins,
         sees: g.setting("$s.conv_kernel", 1, 63)?,
@@ -508,6 +727,7 @@ fn MetalCard.load(g: ears.gguf.Gguf, b: [u8], s: str) -> MetalCard needs { Metal
         let whisper = s == "stt.whisper.encoder"
         let wide = g.setting(if whisper { "$s.ffn_dim" } else { "$s.d_ff" }, 8, 16384)?
         let part: Part = if whisper { .Whisper(r.whisper(g, b, s, d, wide)?) } else { .Fast(r.fast(g, b, s, d)?) }
+        let pen: Vec<Pen> = if whisper { [r.pen(g, b, d)?] } else if s == "stt.canary.encoder" { [r.pen_canary(g, b, d)?] } else if s == "stt.cohere_v2.encoder" { [r.pen_cohere(g, b, d)?] } else { [] }
         if copy {
             if r.at > b.len() + (1 << 20) { fail ears.tensors.shape() }
             let to = Metal.number(file, Metal.sel(c"contents"))
@@ -526,6 +746,7 @@ fn MetalCard.load(g: ears.gguf.Gguf, b: [u8], s: str) -> MetalCard needs { Metal
             heads,
             wide,
             part,
+            pen,
         }
     }
 }
@@ -546,16 +767,23 @@ fn said(e: u64) -> str needs { Metal } {
     std.text.from_utf8_slice(out) catch { _ => "" }
 }
 
-fn steps(device: u64) -> Vec<u64> needs { Metal, std.tasks.Tasks } fails { ears.tensors.Wrong } {
-    let text = written(ears_metal.kernels.TEXT)?
+/// The steps of `who`, and those for these kinds of weights; 0 for the others.
+fn steps(device: u64, who: u64, kinds: [bool]) -> Vec<u64> needs { Metal, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let text = written(ears_metal.kernels.text(kinds))?
     let why = Out { at: 0 }
     let library = Metal.made(device, Metal.sel(c"newLibraryWithSource:options:error:"), text, 0, mut why)
     if library == 0 { fail wrong("the graphics card does not understand its kernels: ${said(why.at)}") }
     // the card's compiler takes several at once
-    let out = std.tasks.par_map_dynamic(STEPS.to_vec(), 1) { name => step_of(device, library, name) }
+    let names: Vec<str> = []
+    for s in STEPS { names.push(if s.1 & who != 0 { s.0.clone() } else { "" }) }
+    for i in 0..kinds.len() { for what in ["product", "few", "piece"] {
+        // what writes reads few rows at a time, and looks pieces up
+        names.push(if kinds[i] && (what == "product" || who & WRITES != 0) { "${what}_${ears_metal.kernels.KINDS[i].1}" } else { "" })
+    } }
+    let out = std.tasks.par_map_dynamic(names, 1) { name => if name == "" { 0 } else { step_of(device, library, name) } }
     Metal.tell(library, Metal.sel(c"release"))
     Metal.tell(text, Metal.sel(c"release"))
-    for s in out { let _ = need(s)? }
+    for i in 0..out.len() { if names[i] != "" { let _ = need(out[i])? } }
     out
 }
 
@@ -574,7 +802,7 @@ fn step_of(device: u64, library: u64, name: str) -> u64 needs { Metal } {
 
 fn MetalCard.free(mut m: MetalCard) needs { Metal } {
     let release = Metal.sel(c"release")
-    for s in m.steps { Metal.tell(s, release) }
+    for s in m.steps { if s != 0 { Metal.tell(s, release) } }
     for o in [m.file, m.floats, m.queue, m.device] { Metal.tell(o, release) }
     if m.long > 0 { let _ = Metal.unmap(m.at, m.long) }
     m.steps.clear()
@@ -593,7 +821,17 @@ fn Way.go(w: Way, step: Step, j: Job, bufs: [At], groups: Size, threads: u64) ne
 }
 
 fn at_of(s: Step) -> u64 {
-    match s { .Bytes => 0, .Fours => 1, .Sixes => 2, .Halves => 3, .Floats => 4, .Norm => 5, .Silu => 6, .Add => 7, .Gate => 8, .Along => 9, .Share => 10, .First => 11, .Second => 12, .Turned => 13, .Spread => 14, .Heed => 15, .FewBytes => 16, .FewFours => 17, .FewSixes => 18, .FewHalves => 19, .PieceBytes => 20, .PieceFours => 21, .PieceSixes => 22, .PieceHalves => 23, .Lay => 24, .LookBack => 25, .LookSound => 26, .Pick => 27, .Whole => 28, .Taken => 29, .Squeeze => 30 }
+    match s {
+        .Floats => 0, .Whole => 1, .Norm => 2, .Silu => 3, .Add => 4, .Gate => 5, .Along => 6, .Share => 7, .First => 8, .Second => 9, .Turned => 10, .Spread => 11, .Heed => 12, .Taken => 13,
+        .Lay => 14, .LookBack => 15, .LookSound => 16, .Pick => 17, .Squeeze => 18, .Sized => 19, .Swish => 20, .Turn => 21, .LookBackWide => 22, .LookSoundWide => 23,
+        .Product(k) => STEPS.len() + 3 * k, .Few(k) => STEPS.len() + 3 * k + 1, .Piece(k) => STEPS.len() + 3 * k + 2,
+    }
+}
+
+/// The place of a kind of weights in `KINDS`.
+fn kind_at(kind: u64) -> u64 {
+    for i in 0..ears_metal.kernels.KINDS.len() { if ears_metal.kernels.KINDS[i].0 == kind { return i } }
+    0
 }
 
 fn u(x: u64) -> u32 { x.to_u32() }
@@ -617,11 +855,11 @@ const SHIFTED: u32 = 1
 const BENT: u32 = 2
 const ADDED: u32 = 3
 const HALF: u32 = 4
+const CUT: u32 = 5
 
 /// c = x W^T, t rows.
-fn Way.linear(w: Way, l: Linear, x: At, c: At, t: u64, more: u32 = PLAIN, beside: u32 = 0) needs { Metal } {
-    let step: Step = if l.kind == ears.gguf.Q8 { .Bytes } else if l.kind == ears.gguf.Q4K { .Fours } else if l.kind == ears.gguf.Q6K { .Sixes } else if l.kind == ears.gguf.F32 { .Floats } else { .Halves }
-    w.shifted(step, Job { n: u(l.n), t: u(t), k: u(l.k), a_row: u(l.row), b_row: u(l.k), c_row: u(l.n), more, beside }, 1, l.w, x, c, w.of(l.add))
+fn Way.linear(w: Way, l: Linear, x: At, c: At, t: u64, more: u32 = PLAIN, beside: u32 = 0, by: f32 = 1.0) needs { Metal } {
+    w.shifted(.Product(kind_at(l.kind)), Job { n: u(l.n), t: u(t), k: u(l.k), a_row: u(l.row), b_row: u(l.k), c_row: u(l.n), more, by, beside }, 1, l.w, x, c, w.of(l.add))
 }
 
 fn Way.of(w: Way, a: At) -> At { At { b: w.floats, at: a.at } }
@@ -630,8 +868,22 @@ fn Way.norm(w: Way, s: At, x: At, c: At, t: u64, d: u64) needs { Metal } {
     w.go(.Norm, Job { k: u(d) }, [x, x, c, w.of(s)], Size { x: t, y: 1, z: 1 }, 32)
 }
 
+/// Each head of `r` rows brought to size 1 and scaled by `s`; `more`: then turned by its place.
+fn Way.turn(w: Way, s: At, turns: At, x: At, r: u64, heads: u64, e: u64, who: At, more: u32, step: u64, beside: u32 = 0) needs { Metal } {
+    // from the weights to the turns, counted in floats
+    let job = Job { k: u(e), b_row: u(heads * e), n: if more == 0 { 0 } else { u((turns.at - s.at) / 4) }, wide: u(step), more, beside }
+    w.go(.Turn, job, [who, x, x, w.of(s)], Size { x: r, y: heads, z: 1 }, 32)
+}
+const BY_ROW: u32 = 1
+const BY_VOICE: u32 = 2
+
+fn Way.sized(w: Way, s: At, x: At, c: At, t: u64, d: u64) needs { Metal } {
+    w.go(.Sized, Job { k: u(d) }, [x, x, c, w.of(s)], Size { x: t, y: 1, z: 1 }, 32)
+}
+
 /// Where each step leaves what it makes.
-struct Desk { x: At, y: At, z: At, q: At, k: At, v: At, far: At, p: At, near: At, apart: At, share: At }
+/// `rows`: the most there is room for.
+struct Desk { x: At, y: At, z: At, q: At, k: At, v: At, far: At, p: At, near: At, apart: At, share: At, rows: u64 }
 
 fn Way.forward(w: Way, s: Forward, o: Desk, t: u64, d: u64) needs { Metal } {
     w.norm(s.norm, o.x, o.y, t, d)
@@ -676,12 +928,9 @@ fn Way.layer(w: Way, l: Layer, o: Desk, t: u64, d: u64, h: u64, sees: u64) needs
 /// How many rows look at the others at a time: all at once would take a lot of room for a long sound.
 const ROWS: u64 = 512
 
-fn Way.plain(w: Way, l: Plain, o: Desk, t: u64, d: u64, h: u64) needs { Metal } {
+/// What every row (q) takes of every other (k, v), left in z.
+fn Way.heeds(w: Way, o: Desk, t: u64, d: u64, h: u64) needs { Metal } {
     let e = d / h
-    w.norm(l.attn, o.x, o.y, t, d)
-    w.linear(l.q, o.y, o.q, t, SHIFTED)
-    w.linear(l.k, o.y, o.k, t, SHIFTED, 1)
-    w.linear(l.v, o.y, o.v, t, SHIFTED, 1)
     let from: u64 = 0
     while from < t {
         let r = std.num.min(t - from, ROWS)
@@ -693,6 +942,40 @@ fn Way.plain(w: Way, l: Plain, o: Desk, t: u64, d: u64, h: u64) needs { Metal } 
         w.product(.Taken, Job { n: u(e), t: u(r), k: u(t), a_row: u(t), b_row: u(d), c_row: u(d), a_head: u(2 * head), b_head: u(e), c_head: u(e) }, h, o.near, o.v, At { b: o.z.b, at: o.z.at + skip })
         from += r
     }
+}
+
+fn Way.gated(w: Way, s: Gated, o: Desk, t: u64, d: u64) needs { Metal } {
+    w.sized(s.norm, o.x, o.y, t, d)
+    w.linear(s.gate, o.y, o.z, t, SHIFTED)
+    w.linear(s.up, o.y, o.p, t, SHIFTED, 1)
+    w.each(.Swish, Job {}, t * s.up.n, [o.p, o.z, o.z, o.z])
+    w.linear(s.down, o.z, o.x, t, ADDED, 0, 0.5)
+}
+
+fn Way.swung(w: Way, l: Swung, o: Desk, turns: At, t: u64, d: u64, h: u64, sees: u64) needs { Metal } {
+    w.gated(l.first, o, t, d)
+    w.sized(l.attn, o.x, o.y, t, d)
+    w.linear(l.q, o.y, o.q, t)
+    w.linear(l.k, o.y, o.k, t, PLAIN, 1)
+    w.linear(l.v, o.y, o.v, t, PLAIN, 1)
+    w.turn(l.q_norm, turns, o.q, t, h, d / h, o.q, BY_ROW, 0)
+    w.turn(l.k_norm, turns, o.k, t, h, d / h, o.k, BY_ROW, 0, 1)
+    w.heeds(o, t, d, h)
+    w.linear(l.out, o.z, o.x, t, ADDED)
+    w.sized(l.conv, o.x, o.y, t, d)
+    w.linear(l.up, o.y, o.z, t)
+    w.each(.Gate, Job { k: u(d) }, t * d, [o.z, o.z, o.y, w.of(l.up.add)])
+    w.each(.Along, Job { t: u(t), k: u(d), more: u(sees) }, t * d, [o.y, o.y, o.z, w.of(l.along)])
+    w.linear(l.down, o.z, o.x, t, ADDED)
+    w.gated(l.second, o, t, d)
+}
+
+fn Way.plain(w: Way, l: Plain, o: Desk, t: u64, d: u64, h: u64) needs { Metal } {
+    w.norm(l.attn, o.x, o.y, t, d)
+    w.linear(l.q, o.y, o.q, t, SHIFTED)
+    w.linear(l.k, o.y, o.k, t, SHIFTED, 1)
+    w.linear(l.v, o.y, o.v, t, SHIFTED, 1)
+    w.heeds(o, t, d, h)
     w.linear(l.out, o.z, o.x, t, ADDED)
     w.norm(l.norm, o.x, o.y, t, d)
     w.linear(l.up, o.y, o.z, t, BENT)
@@ -711,7 +994,19 @@ fn laid(sizes: [u64]) -> (Vec<u64>, u64) {
 }
 
 fn MetalCard.run(m: MetalCard, x: [f32], t: u64) -> Option<Vec<f32>> needs { Metal } {
-    match m.part { .Fast(f) => m.run_fast(f, x, t), .Whisper(f) => m.run_whisper(f, x, t) }
+    let pool = Metal.enter()
+    defer Metal.leave(pool)
+    let release = Metal.sel(c"release")
+    let sound = m.shown(x)
+    if sound == 0 { return .None }
+    defer Metal.tell(sound, release)
+    let r = m.rows(t)
+    let (rooms, o) = m.table(r)?
+    defer let_go(rooms)
+    let commands = Metal.ask(m.queue, Metal.sel(c"commandBuffer"))
+    let w = m.way(commands)?
+    w.encoder(m, o, sound, t, r)
+    w.done(commands, o.x.b, r * m.d)
 }
 
 /// `n` floats the card can write, or `x` for it to read; 0 when it has no room.
@@ -723,7 +1018,7 @@ fn MetalCard.way(m: MetalCard, commands: u64) -> Option<Way> needs { Metal } {
     if commands == 0 { return .None }
     let to = Metal.ask1(commands, Metal.sel(c"computeCommandEncoderWithDispatchType:"), 1)
     if to == 0 { return .None }
-    Metal.small(to, Metal.sel(c"setThreadgroupMemoryLength:atIndex:"), 8192, 0)
+    Metal.small(to, Metal.sel(c"setThreadgroupMemoryLength:atIndex:"), 12288, 0)
     .Some(Way { to, wait: Metal.sel(c"memoryBarrierWithScope:"), steps: m.steps.clone(), floats: m.floats, pipeline: Metal.sel(c"setComputePipelineState:"), buffer: Metal.sel(c"setBuffer:offset:atIndex:"), bytes: Metal.sel(c"setBytes:length:atIndex:"), go: Metal.sel(c"dispatchThreadgroups:threadsPerThreadgroup:") })
 }
 
@@ -739,14 +1034,44 @@ fn Way.done(w: Way, commands: u64, room: u64, n: u64) -> Option<Vec<f32>> needs 
     .Some(out)
 }
 
-/// Room for `t` rows on their way through Whisper's encoder.
-fn MetalCard.table(m: MetalCard, f: Whisper, t: u64) -> Option<(u64, Desk)> needs { Metal } {
+/// Gives these back.
+fn let_go(these: [u64]) needs { Metal } { for x in these { Metal.tell(x, Metal.sel(c"release")) } }
+
+/// The encoder's rows for `n` frames of bands.
+fn MetalCard.rows(m: MetalCard, n: u64) -> u64 { if m.part is .Whisper(_) { n / 2 } else { (((n + 1) / 2 + 1) / 2 + 1) / 2 } }
+
+/// Room for up to `t` rows on their way through the encoder, and the buffers that make it; x is at the start of the first.
+fn MetalCard.table(m: MetalCard, t: u64) -> Option<(Vec<u64>, Desk)> needs { Metal } {
     let d = m.d
-    let (starts, all) = laid([t * d, t * d, std.num.max(2 * t * 3 * f.bins, t * std.num.max(m.wide, 3 * d)), t * d, t * d, t * d, m.heads * (std.num.min(t, ROWS) * t + 1) / 2])
+    let h = m.heads
+    // what is brought to the size of what writes is left in q, k and v
+    let more = if m.pen.len() > 0 { std.num.max(d, m.pen[0].d) } else { d }
+    let n = 2 * t - 1
+    let some = h * (std.num.min(t, ROWS) * t + 1) / 2
+    // x, y, z, q, k, v, near, then p, apart, share
+    let sizes = match m.part {
+        .Whisper(f) => [t * d, t * d, std.num.max(2 * t * 3 * f.bins, t * std.num.max(m.wide, 3 * d)), t * d, t * d, t * d, some, 1, 1, 1]
+        .Fast(f) => if f.swung.len() > 0 { [t * d, t * more, t * std.num.max(std.num.max(m.wide, 2 * d), more), t * more, t * d, t * d, some, t * m.wide, 1, 1] } else { [t * d, t * d, t * std.num.max(m.wide, 2 * d), t * d, t * d, t * d, h * t * t, n * d, h * t * n, h * t * t] }
+    }
+    let (starts, all) = laid(sizes)
+    // what the first steps of the fast ones need is free again for their layers
+    if m.part is .Fast(f) { all = std.num.max(all, t * d + 128 + 2 * (2 * t * (f.bins / 4) * f.ch) + 64) }
     let room = m.room(all)
     if room == 0 { return .None }
-    let near = At { b: room, at: starts[6] }
-    .Some((room, Desk { x: At { b: room, at: starts[0] }, y: At { b: room, at: starts[1] }, z: At { b: room, at: starts[2] }, q: At { b: room, at: starts[3] }, k: At { b: room, at: starts[4] }, v: At { b: room, at: starts[5] }, near, far: near, p: near, apart: near, share: near }))
+    let rooms: Vec<u64> = [room]
+    let far = At { b: room, at: 0 }
+    if m.part is .Fast(f) { if f.layers.len() > 0 {
+        far.b = m.shown(ears.card.waves(t, d))
+        if far.b == 0 { Metal.tell(room, Metal.sel(c"release")); return .None }
+        rooms.push(far.b)
+    } }
+    // the waves of fewer rows are the middle of these: `Way.fast` starts further
+    .Some((rooms, Desk { x: At { b: room, at: starts[0] }, y: At { b: room, at: starts[1] }, z: At { b: room, at: starts[2] }, q: At { b: room, at: starts[3] }, k: At { b: room, at: starts[4] }, v: At { b: room, at: starts[5] }, far, p: At { b: room, at: starts[7] }, near: At { b: room, at: starts[6] }, apart: At { b: room, at: starts[8] }, share: At { b: room, at: starts[9] }, rows: t }))
+}
+
+/// `n` frames of bands become `r` rows, left in `o.x`.
+fn Way.encoder(w: Way, m: MetalCard, o: Desk, sound: u64, n: u64, r: u64) needs { Metal } {
+    match m.part { .Fast(f) => w.fast(m, f, o, sound, n, r), .Whisper(f) => w.whisper(m, f, o, sound, n) }
 }
 
 /// `n` frames of bands, an even number of them: one row for two, left in `o.x`.
@@ -766,25 +1091,9 @@ fn Way.whisper(w: Way, m: MetalCard, f: Whisper, o: Desk, sound: u64, n: u64) ne
     w.norm(f.last, o.x, o.x, t, d)
 }
 
-fn MetalCard.run_whisper(m: MetalCard, f: Whisper, x: [f32], n: u64) -> Option<Vec<f32>> needs { Metal } {
-    let pool = Metal.enter()
-    defer Metal.leave(pool)
-    let release = Metal.sel(c"release")
-    let sound = m.shown(x)
-    if sound == 0 { return .None }
-    defer Metal.tell(sound, release)
-    let (room, o) = m.table(f, n / 2)?
-    defer Metal.tell(room, release)
-    let commands = Metal.ask(m.queue, Metal.sel(c"commandBuffer"))
-    let w = m.way(commands)?
-    w.whisper(m, f, o, sound, n)
-    w.done(commands, room, n / 2 * m.d)
-}
-
 /// c = x W^T for a few rows.
 fn Way.few(w: Way, l: Linear, x: At, c: At, t: u64, more: u32 = PLAIN, beside: u32 = 0) needs { Metal } {
-    let step: Step = if l.kind == ears.gguf.Q8 { .FewBytes } else if l.kind == ears.gguf.Q4K { .FewFours } else if l.kind == ears.gguf.Q6K { .FewSixes } else { .FewHalves }
-    w.go(step, Job { n: u(l.n), t: u(t), k: u(l.k), a_row: u(l.row), b_row: u(l.k), c_row: u(l.n), more, beside }, [l.w, x, c, w.of(l.add)], Size { x: (t + 7) / 8, y: (l.n + 31) / 32, z: 1 }, 32)
+    w.go(.Few(kind_at(l.kind)), Job { n: u(l.n), t: u(t), k: u(l.k), a_row: u(l.row), b_row: u(l.k), c_row: u(l.n), more, beside }, [l.w, x, c, w.of(l.add)], Size { x: (t + 7) / 8, y: (l.n + 31) / 32, z: 1 }, 32)
 }
 
 /// Where voices keep what they look at: half floats, `voice` of them each, layer after layer, the keys of `rows`
@@ -799,53 +1108,99 @@ fn Kept.layer(k: Kept, l: u64, d: u64) -> At { At { b: k.b, at: l * 2 * k.rows *
 fn sound_layer(rows: u64, d: u64, heads: u64) -> u64 { rows * d + 4 * rows * heads }
 
 /// One more piece for each of `r` voices, whose rows are `who`: the `s`th since they were told. `choose`: some do.
-fn Way.write(w: Way, p: Pen, o: Desk, own: Kept, heard: Kept, who: At, r: u64, d: u64, s: u64, choose: bool) needs { Metal } {
+fn Way.write(w: Way, p: Pen, o: Desk, own: Kept, heard: Kept, who: At, r: u64, s: u64, choose: bool) needs { Metal } {
+    let d = p.d
     let e = d / p.heads
+    // what a row it wrote is kept as: `few` heads
+    let kd = p.few * e
+    let back: Step = if e == 128 { .LookBackWide } else { .LookBack }
+    let over: Step = if e == 128 { .LookSoundWide } else { .LookSound }
     let all = Size { x: r, y: p.heads, z: 1 }
-    let step: Step = if p.pieces.kind == ears.gguf.Q8 { .PieceBytes } else if p.pieces.kind == ears.gguf.Q4K { .PieceFours } else if p.pieces.kind == ears.gguf.Q6K { .PieceSixes } else { .PieceHalves }
-    w.each(step, Job { k: u(d), a_row: u(p.pieces.row), wide: u(s) }, r * d, [p.pieces.w, w.of(p.places), o.x, who])
+    w.each(.Piece(kind_at(p.pieces.kind)), Job { k: u(d), a_row: u(p.pieces.row), wide: u(s), more: if p.sized { 1 } else { 0 } }, r * d, [p.pieces.w, w.of(p.places), o.x, who])
+    if p.dress is .Some(n) { w.norm(n, o.x, o.x, r, d) }
     for i in 0..p.layers.len() {
         let l = p.layers[i]
-        w.norm(l.own_norm, o.x, o.y, r, d)
+        w.level(p, l.own_norm, o.x, o.y, r)
         w.few(l.q, o.y, o.q, r, SHIFTED)
         w.few(l.k, o.y, o.k, r, PLAIN, 1)
         w.few(l.v, o.y, o.v, r, PLAIN, 1)
-        let mine = own.layer(i, d)
-        let values = At { b: mine.b, at: mine.at + own.rows * d * 2 }
-        w.each(.Lay, Job { k: u(d), a_head: u(own.voice), wide: u(s) }, r * d, [who, o.k, mine, w.of(l.k.add)])
-        w.each(.Lay, Job { k: u(d), a_head: u(own.voice), wide: u(s), beside: 1 }, r * d, [who, o.v, values, w.of(l.v.add)])
-        let job = Job { k: u(e), a_row: u(d), wide: u(s), by: 1.0 / e.to_f32().sqrt() }
+        if p.sized {
+            w.turn(l.q_norm, p.turns, o.q, r, p.heads, e, who, BY_VOICE, s)
+            w.turn(l.k_norm, p.turns, o.k, r, p.few, e, who, BY_VOICE, s, 1)
+        }
+        let mine = own.layer(i, kd)
+        let values = At { b: mine.b, at: mine.at + own.rows * kd * 2 }
+        w.each(.Lay, Job { k: u(kd), a_head: u(own.voice), wide: u(s) }, r * kd, [who, o.k, mine, w.of(l.k.add)])
+        w.each(.Lay, Job { k: u(kd), a_head: u(own.voice), wide: u(s), beside: 1 }, r * kd, [who, o.v, values, w.of(l.v.add)])
+        let job = Job { k: u(e), t: u(p.heads / p.few), a_row: u(kd), b_row: u(d), wide: u(s), by: 1.0 / e.to_f32().sqrt() }
         job.a_head = u(own.voice)
-        job.b_head = u(own.rows * d)
-        w.go(.LookBack, job, [mine, o.q, o.z, who], all, 256)
+        job.b_head = u(own.rows * kd)
+        w.go(back, job, [mine, o.q, o.z, who], all, 256)
         w.few(l.out, o.z, o.x, r, ADDED)
-        w.norm(l.norm, o.x, o.y, r, d)
+        w.level(p, l.norm, o.x, o.y, r)
         w.few(l.sq, o.y, o.q, r, SHIFTED)
+        if p.sized { w.turn(l.sq_norm, p.turns, o.q, r, p.heads, e, who, 0, s) }
+        job.t = 1
+        job.a_row = u(d)
         job.a_head = u(heard.voice)
         job.b_head = u(heard.rows * d / 2)
-        w.go(.LookSound, job, [At { b: heard.b, at: i * sound_layer(heard.rows, d, p.heads) }, o.q, o.z, who], all, 256)
+        w.go(over, job, [At { b: heard.b, at: i * sound_layer(heard.rows, d, p.heads) }, o.q, o.z, who], all, 256)
         w.few(l.sout, o.z, o.x, r, ADDED)
-        w.norm(l.last, o.x, o.y, r, d)
-        w.few(l.up, o.y, o.z, r, BENT)
+        w.level(p, l.last, o.x, o.y, r)
+        if p.sized {
+            w.few(l.gate, o.y, o.z, r, SHIFTED)
+            w.few(l.up, o.y, o.p, r, SHIFTED, 1)
+            w.each(.Swish, Job {}, r * p.wide, [o.p, o.z, o.z, o.z])
+        } else { w.few(l.up, o.y, o.z, r, p.bend) }
         w.few(l.down, o.z, o.x, r, ADDED)
     }
     if choose {
-        w.norm(p.last, o.x, o.y, r, d)
-        w.few(p.pieces, o.y, o.near, r)
+        w.level(p, p.last, o.x, o.y, r)
+        w.few(p.head, o.y, o.near, r, SHIFTED)
     }
-    w.go(.Pick, Job { n: u(p.pieces.n), wide: u(s) }, [o.near, o.near, who, w.of(p.less)], Size { x: r, y: 1, z: 1 }, 256)
+    w.go(.Pick, Job { n: u(p.head.n), wide: u(s) }, [o.near, o.near, who, w.of(p.less)], Size { x: r, y: 1, z: 1 }, 256)
+}
+
+fn Way.level(w: Way, p: Pen, s: At, x: At, c: At, r: u64) needs { Metal } { if p.sized { w.sized(s, x, c, r, p.d) } else { w.norm(s, x, c, r, p.d) } }
+
+/// What each layer will look at of the `t` rows in `o.x`: `keys`, where the first one's are kept.
+fn Way.kept(w: Way, m: MetalCard, p: Pen, o: Desk, keys: At, t: u64, long: u64) needs { Metal } {
+    let d = p.d
+    let e = d / p.heads
+    let from = o.x
+    if p.bridge is .Some((n, l)) {
+        w.sized(n, o.x, o.x, t, m.d)
+        w.linear(l, o.x, o.q, t, SHIFTED)
+        from = o.q
+    }
+    for i in 0..p.layers.len() {
+        let l = p.layers[i]
+        let keys = At { b: keys.b, at: keys.at + i * sound_layer(long, d, p.heads) }
+        let job = Job { k: u(e), a_row: u(d), c_head: u(long * d) }
+        let size = Size { x: t, y: p.heads, z: 1 }
+        w.linear(l.sk, from, o.y, t)
+        w.linear(l.sv, from, o.z, t, PLAIN, 1)
+        if p.sized { w.turn(l.sk_norm, p.turns, o.y, t, p.heads, e, o.y, 0, 0) }
+        w.go(.Squeeze, job, [o.y, o.y, keys, w.of(l.sk.add)], size, 32)
+        job.c_head = u(long * d / 2 + 2 * long * p.heads)
+        job.beside = 1
+        w.go(.Squeeze, job, [o.z, o.z, At { b: keys.b, at: keys.at + long * d / 2 }, w.of(l.sv.add)], size, 32)
+    }
 }
 
 /// A voice being written: which sound and its rows, how many pieces it was told or chose, the last, and those it will be told.
-struct Hand { sound: u64, rows: u64, at: u64, piece: u32, told: Vec<u32>, wrote: ears.card.Wrote, busy: bool }
+struct Hand { sound: u64, rows: u64, at: u64, piece: u32, told: Vec<u32>, wrote: ears.card.Wrote, busy: bool, favour: Vec<ears.bias.State> }
 
 /// Every sound is heard once there is room for it among the voices written at a time, so that each piece reads the
 /// weights once for all of them; a voice that ends leaves its place to the next sound at once.
-fn MetalCard.write(m: MetalCard, f: Whisper, p: Pen, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: ears.card.Ask) -> Option<Vec<ears.card.Wrote>> needs { Metal, std.tasks.Tasks } {
-    let d = m.d
+/// `bands`: those of a sound, for so many frames.
+fn MetalCard.write(m: MetalCard, bands: ([f32], u64) -> Vec<f32>, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: ears.card.Ask) -> Option<Vec<ears.card.Wrote>> needs { Metal, std.tasks.Tasks } {
+    if m.pen.len() == 0 { return .None }
+    let p = m.pen[0]
+    let d = p.d
     let n = p.layers.len()
     let (longest, about) = line.sizes()
-    let long = ask_frames(ask, longest) / 2
+    let long = m.rows(m.frames(ask, longest))
     let out: Vec<ears.card.Wrote> = []
     if long == 0 { return .Some(out) }
     let voice = n * sound_layer(long, d, p.heads)
@@ -853,25 +1208,28 @@ fn MetalCard.write(m: MetalCard, f: Whisper, p: Pen, ear: ears.whisper.Whisper, 
     let release = Metal.sel(c"release")
     let pool = Metal.enter()
     defer Metal.leave(pool)
-    let (room, o) = m.table(f, long)?
-    defer Metal.tell(room, release)
-    let (starts, all) = laid([VOICES * d, VOICES * d, VOICES * p.wide, VOICES * d, VOICES * d, VOICES * d, VOICES * p.pieces.n, 16 * MOST_VOICES + STEPS_AT_ONCE * MOST_VOICES])
+    let (rooms, o) = m.table(long)?
+    defer let_go(rooms)
+    let (starts, all) = laid([VOICES * d, VOICES * d, VOICES * p.wide, VOICES * d, VOICES * d, VOICES * d, VOICES * p.head.n, 16 * MOST_VOICES + STEPS_AT_ONCE * MOST_VOICES, VOICES * p.wide])
     let desk = m.room(all)
     if desk == 0 { return .None }
     defer Metal.tell(desk, release)
     let near = At { b: desk, at: starts[6] }
-    let pen = Desk { x: At { b: desk, at: starts[0] }, y: At { b: desk, at: starts[1] }, z: At { b: desk, at: starts[2] }, q: At { b: desk, at: starts[3] }, k: At { b: desk, at: starts[4] }, v: At { b: desk, at: starts[5] }, near, far: near, p: near, apart: near, share: near }
+    let pen = Desk { x: At { b: desk, at: starts[0] }, y: At { b: desk, at: starts[1] }, z: At { b: desk, at: starts[2] }, q: At { b: desk, at: starts[3] }, k: At { b: desk, at: starts[4] }, v: At { b: desk, at: starts[5] }, near, far: near, p: At { b: desk, at: starts[8] }, apart: near, share: near, rows: VOICES }
     let who = At { b: desk, at: starts[7] }
     let heard = Kept { b: m.room(voices * voice / 4), rows: long, voice }
     if heard.b == 0 { return .None }
     defer Metal.tell(heard.b, release)
-    let own = Kept { b: m.room(voices * n * ROOM * d), rows: ROOM, voice: n * 2 * ROOM * d }
+    let kd = p.few * (d / p.heads)
+    let own = Kept { b: m.room(voices * n * p.room * kd), rows: p.room, voice: n * 2 * p.room * kd }
     if own.b == 0 { return .None }
     defer Metal.tell(own.b, release)
     let paper = Metal.number(desk, Metal.sel(c"contents")) + who.at
     let hands: Vec<Hand> = []
-    for _ in 0..voices { hands.push(Hand { sound: 0, rows: 0, at: 0, piece: 0, told: Vec.new(), wrote: ears.card.Wrote { tongue: 0, said: Vec.new(), again: false }, busy: false }) }
+    for _ in 0..voices { hands.push(Hand { sound: 0, rows: 0, at: 0, piece: 0, told: Vec.new(), wrote: ears.card.Wrote { tongue: 0, said: Vec.new(), again: false }, busy: false, favour: Vec.new() }) }
     let next: u64 = 0
+    // with words to favour, each piece is chosen here, one at a time
+    let steps = if ask.favour.len() > 0 { 1 } else { STEPS_AT_ONCE }
     loop {
         // what is told in one turn is let go at its end
         let turn = Metal.enter()
@@ -879,36 +1237,25 @@ fn MetalCard.write(m: MetalCard, f: Whisper, p: Pen, ear: ears.whisper.Whisper, 
         for h in 0..voices {
             while !hands[h].busy && (next < line.parts.len() || line.more(vad, x)) {
                 let (from, to) = line.parts[next]
-                let many = ask_frames(ask, to - from)
+                let many = m.frames(ask, to - from)
                 next += 1
                 out.push(ears.card.Wrote { tongue: 0, said: Vec.new(), again: false })
-                if many < 2 { continue }
+                if many < 8 { continue }
+                let t = m.rows(many)
                 let told: Vec<u32> = []
                 if ask.tongue is .Some(k) { told.push(u(k)) } else if ask.tongues { told.push(TONGUE) }
                 for k in ask.task { told.push(u(k)) }
                 told.push(FIRST)
-                hands[h] = Hand { sound: next - 1, rows: many / 2, at: 0, piece: u(ask.start), told, wrote: ears.card.Wrote { tongue: ask.tongue ?? 0, said: Vec.new(), again: false }, busy: true }
+                hands[h] = Hand { sound: next - 1, rows: t, at: 0, piece: u(ask.start), told, wrote: ears.card.Wrote { tongue: ask.tongue ?? 0, said: Vec.new(), again: false }, busy: true, favour: Vec.new() }
+                for f in ask.favour { hands[h].favour.push(f.state()) }
                 // the card hears the last sound while the bands of this one are worked out
-                let sound = m.shown(ear.listen(x[from..to], many))
+                let sound = m.shown(bands(x[from..to], many))
                 if sound == 0 { return .None }
                 defer Metal.tell(sound, release)
                 let commands = Metal.ask(m.queue, Metal.sel(c"commandBuffer"))
                 let w = m.way(commands)?
-                w.whisper(m, f, o, sound, many)
-                // what each layer will look at
-                let t = many / 2
-                for i in 0..n {
-                    let l = p.layers[i]
-                    let keys = At { b: heard.b, at: h * voice + i * sound_layer(long, d, p.heads) }
-                    let job = Job { k: u(d / p.heads), a_row: u(d), c_head: u(long * d) }
-                    let size = Size { x: t, y: p.heads, z: 1 }
-                    w.linear(l.sk, o.x, o.y, t)
-                    w.linear(l.sv, o.x, o.z, t, PLAIN, 1)
-                    w.go(.Squeeze, job, [o.y, o.y, keys, w.of(l.sk.add)], size, 32)
-                    job.c_head = u(long * d / 2 + 2 * long * p.heads)
-                    job.beside = 1
-                    w.go(.Squeeze, job, [o.z, o.z, At { b: keys.b, at: keys.at + long * d / 2 }, w.of(l.sv.add)], size, 32)
-                }
+                w.encoder(m, o, sound, many, t)
+                w.kept(m, p, o, At { b: heard.b, at: h * voice }, t, long)
                 // the card does one thing after the other: what follows waits for this by itself
                 Metal.tell(w.to, Metal.sel(c"endEncoding"))
                 Metal.tell(commands, Metal.sel(c"commit"))
@@ -925,14 +1272,14 @@ fn MetalCard.write(m: MetalCard, f: Whisper, p: Pen, ear: ears.whisper.Whisper, 
             for s in 0u64..12 {
                 let k = if s < w.told.len() { w.told[s] } else { CHOOSE }
                 told.push(k)
-                if s < STEPS_AT_ONCE && k >= CHOOSE { choose[s] = true }
+                if s < steps && k >= CHOOSE { choose[s] = true }
             }
         }
         if rows.len() == 0 { break }
         let _ = Metal.rows_in(paper, told, told.len() * 4)
         let commands = Metal.ask(m.queue, Metal.sel(c"commandBuffer"))
         let w = m.way(commands)?
-        for s in 0..STEPS_AT_ONCE { w.write(p, pen, own, heard, who, rows.len(), d, s, choose[s]) }
+        for s in 0..steps { w.write(p, pen, own, heard, who, rows.len(), s, choose[s]) }
         Metal.tell(w.to, Metal.sel(c"endEncoding"))
         Metal.tell(commands, Metal.sel(c"commit"))
         Metal.tell(commands, Metal.sel(c"waitUntilCompleted"))
@@ -942,9 +1289,15 @@ fn MetalCard.write(m: MetalCard, f: Whisper, p: Pen, ear: ears.whisper.Whisper, 
         let _ = Metal.rows_out(mut chose, paper + 64 * MOST_VOICES, bytes)
         for r in 0..rows.len() {
             let h = rows[r]
-            for s in 0..STEPS_AT_ONCE {
+            for s in 0..steps {
                 let k = chose[s * MOST_VOICES + r]
                 let how = if s < hands[h].told.len() { hands[h].told[s] } else { CHOOSE }
+                if how >= CHOOSE && ask.favour.len() > 0 {
+                    let logits = Vec.filled<f32>(p.head.n, 0.0)
+                    let _ = Metal.copy_out(mut logits, Metal.number(desk, Metal.sel(c"contents")) + near.at + r * p.head.n * 4, p.head.n * 4)
+                    k = u(ask.favour[0].pick(hands[h].favour[0], logits, .Some(ask.end)))
+                    if k.to_u64() != ask.end { ask.favour[0].advance(mut hands[h].favour[0], k.to_u64()) }
+                }
                 hands[h].piece = k
                 hands[h].at += 1
                 if how < CHOOSE { continue }
@@ -954,54 +1307,42 @@ fn MetalCard.write(m: MetalCard, f: Whisper, p: Pen, ear: ears.whisper.Whisper, 
                 if !ask.once && ears.writer.again(hands[h].wrote.said) { hands[h].wrote.again = true; hands[h].busy = false; break }
                 if hands[h].wrote.said.len() >= ask.most || ears.writer.looping(hands[h].wrote.said) { hands[h].busy = false; break }
             }
-            hands[h].told.drop_front(std.num.min(STEPS_AT_ONCE, hands[h].told.len()))
+            hands[h].told.drop_front(std.num.min(steps, hands[h].told.len()))
             if !hands[h].busy { out[hands[h].sound] = std.mem.take(mut hands[h].wrote) }
         }
     }
     .Some(out)
 }
 
-fn MetalCard.run_fast(m: MetalCard, f: Fast, x: [f32], t: u64) -> Option<Vec<f32>> needs { Metal } {
-    let pool = Metal.enter()
-    defer Metal.leave(pool)
+/// Frames of bands for so many samples: for Whisper, an even number of them, with the silence it is told to hear after.
+fn MetalCard.frames(m: MetalCard, ask: ears.card.Ask, samples: u64) -> u64 {
+    if m.part is .Whisper(_) { std.num.min(samples / ears.whisper.HOP + ask.rest, ears.whisper.FULL) / 2 * 2 } else { samples / ears.fast.HOP }
+}
+
+/// `t` frames of bands become `r` rows, left in `o.x`.
+fn Way.fast(w: Way, m: MetalCard, f: Fast, o: Desk, sound: u64, t: u64, r: u64) needs { Metal } {
     let d = m.d
     let h = m.heads
-    let t1 = (t + 1) / 2
-    let t2 = (t1 + 1) / 2
-    let r = (t2 + 1) / 2
+    let t2 = ((t + 1) / 2 + 1) / 2
     let (f2, f3) = (f.bins / 4, f.bins / 8)
-    let n = 2 * r - 1
-    // one room for all: what the first steps need is free again for the layers
-    let (starts, all) = laid([r * d, r * d, r * std.num.max(m.wide, 2 * d), r * d, r * d, r * d, n * d, n * d, h * r * r, h * r * n, h * r * r])
     let early = t2 * f2 * f.ch
-    let all = std.num.max(all, r * d + 128 + 2 * early + 64)
-    let release = Metal.sel(c"release")
-    let sound = m.shown(x)
-    if sound == 0 { return .None }
-    defer Metal.tell(sound, release)
-    let room = m.room(all)
-    if room == 0 { return .None }
-    defer Metal.tell(room, release)
-    let wave = m.shown(ears.card.waves(r, d))
-    if wave == 0 { return .None }
-    defer Metal.tell(wave, release)
-    let o = Desk { x: At { b: room, at: starts[0] }, y: At { b: room, at: starts[1] }, z: At { b: room, at: starts[2] }, q: At { b: room, at: starts[3] }, k: At { b: room, at: starts[4] }, v: At { b: room, at: starts[5] }, far: At { b: wave, at: 0 }, p: At { b: room, at: starts[7] }, near: At { b: room, at: starts[8] }, apart: At { b: room, at: starts[9] }, share: At { b: room, at: starts[10] } }
-    let commands = Metal.ask(m.queue, Metal.sel(c"commandBuffer"))
-    let w = m.way(commands)?
     // eight frames into one
     let ch = f.ch
     let s = At { b: sound, at: 0 }
-    let e1 = At { b: room, at: (r * d + 63) / 64 * 256 }
-    let e2 = At { b: room, at: e1.at + (early + 63) / 64 * 256 }
+    let e1 = At { b: o.x.b, at: (r * d + 63) / 64 * 256 }
+    let e2 = At { b: o.x.b, at: e1.at + (early + 63) / 64 * 256 }
     let mix = w.of(f.mix)
-    w.each(.First, Job { t: u(t), k: u(ch), wide: u(f.bins) }, early, [s, s, e1, w.of(f.first)])
+    let more = f.bent
+    w.each(.First, Job { t: u(t), k: u(ch), wide: u(f.bins), more }, early, [s, s, e1, w.of(f.first)])
     w.product(.Floats, Job { n: u(ch), t: u(t2 * f2), k: u(ch), a_row: u(ch), b_row: u(ch), c_row: u(ch) }, 1, mix, e1, e2)
-    w.each(.Second, Job { t: u(t2), k: u(ch), wide: u(f2) }, r * f3 * ch, [e2, e2, e1, w.of(f.second)])
+    w.each(.Second, Job { t: u(t2), k: u(ch), wide: u(f2), more }, r * f3 * ch, [e2, e2, e1, w.of(f.second)])
     w.product(.Floats, Job { n: u(ch), t: u(r * f3), k: u(ch), a_row: u(ch), b_row: u(ch), c_row: u(ch) }, 1, At { b: mix.b, at: mix.at + ch * ch * 4 }, e1, e2)
-    w.each(.Turned, Job { k: u(ch), wide: u(f3) }, r * f3 * ch, [e2, e2, e1, w.of(f.last)])
+    w.each(.Turned, Job { k: u(ch), wide: u(f3), more }, r * f3 * ch, [e2, e2, e1, w.of(f.last)])
     w.linear(f.out, e1, o.x, r)
     w.each(.Add, Job { k: u(d), by: f.grow }, r * d, [o.x, o.x, o.x, w.of(f.out.add)])
+    for l in f.swung { w.swung(l, o, f.turns, r, d, h, f.sees) }
+    if f.layers.len() == 0 { return }
+    let o = o
+    o.far = At { b: o.far.b, at: o.far.at + (o.rows - r) * d * 4 }
     for l in f.layers { w.layer(l, o, r, d, h, f.sees) }
-    w.done(commands, room, r * d)
 }
-

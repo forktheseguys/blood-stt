@@ -22,8 +22,8 @@ struct Block { own: Look, cross: Look, norm: ears.fast.Norm, up: ears.linear.Lin
 /// The sound as one layer sees it, head by head, and what that layer wrote so far.
 struct Seen { sound: Vec<(ears.linear.Packed, ears.linear.Packed)>, k: Vec<f32>, v: Vec<f32> }
 
-pub struct Cohere {
-    ear: ears.fast.Ear,
+/// What writes, from the encoder's rows on.
+struct Pen {
     heard: ears.fast.Norm,
     bridge: ears.linear.Linear,
     blocks: Vec<Block>,
@@ -31,6 +31,12 @@ pub struct Cohere {
     /// Each piece of words, to look up and to choose from.
     pieces: ears.linear.Linear,
     heads: u64,
+}
+
+pub struct Cohere {
+    ear: ears.fast.Ear,
+    /// By itself; none when the graphics card writes.
+    pen: Vec<Pen>,
     names: Vec<str>,
     before: Vec<u64>,
     end: u64,
@@ -90,7 +96,7 @@ fn Look.sound(s: Look, rows: [f32], t: u64, heads: u64) -> Seen needs { std.task
 }
 
 /// Its thoughts after piece `id`, the `at`th.
-fn Cohere.step(m: Cohere, id: u64, at: u64, mut desk: Vec<Seen>) -> Vec<f32> needs { std.tasks.Tasks } {
+fn Pen.step(m: Pen, id: u64, at: u64, mut desk: Vec<Seen>) -> Vec<f32> needs { std.tasks.Tasks } {
     let x = if m.pieces.w is .Int(q) { q.row(id) } else { Vec.new() }
     let by = ears.fast.turns(at, 1, m.blocks[0].own.q.n() / m.heads)
     for l in 0..m.blocks.len() {
@@ -119,32 +125,57 @@ pub fn Cohere.hear(m: Cohere, x: [f32], language: str) -> str needs { ears.card.
 /// The same, with opt-in hotword / phrase logit biasing.
 pub fn Cohere.hear_biased(m: Cohere, x: [f32], language: str, hotwords: [str]) -> str needs { ears.card.Cards, std.tasks.Tasks } {
     if x.len() < 1280 { return "" }
+    if m.together() {
+        let line = ears.line.Line.of([(0u64, x.len())])
+        let all = m.hear_all(x, mut line, [], language, hotwords)
+        return if all.len() > 0 { all[0].clone() } else { "" }
+    }
     let bias = ears.bias.Bias.new(m.names, hotwords)
     let st = bias.state()
     let (rows, t) = m.ear.hear(x)
-    m.heard.run(mut rows)
-    let rows = m.bridge.apply(rows, t)
+    m.pen[0].heard.run(mut rows)
+    let rows = m.pen[0].bridge.apply(rows, t)
     let desk: Vec<Seen> = []
-    for s in m.blocks { desk.push(s.cross.sound(rows, t, m.heads)) }
+    for s in m.pen[0].blocks { desk.push(s.cross.sound(rows, t, m.pen[0].heads)) }
     let y: Vec<f32> = []
     let at: u64 = 0
-    let ask = m.before.clone()
-    ask.push(if m.find("<|$language|>") is .Some(id) { id } else { m.find("<|unklang|>") ?? m.before[0] })
-    for id in ask {
-        y = m.step(id, at, mut desk)
+    for id in m.told(language) {
+        y = m.pen[0].step(id, at, mut desk)
         at += 1
     }
     let said: Vec<u64> = []
     while said.len() < MOST && !ears.writer.looping(said) {
-        let logits = m.pieces.apply_one(y)
+        let logits = m.pen[0].pieces.apply_one(y)
         let id = if bias.is_empty() { ears.fast.best_of(logits) } else { bias.pick(st, logits, .Some(m.end)) }
         if id == m.end { break }
         if !bias.is_empty() { bias.advance(mut st, id) }
         said.push(id)
-        y = m.step(id, at, mut desk)
+        y = m.pen[0].step(id, at, mut desk)
         at += 1
     }
     m.spell(ears.writer.unlooped(said))
+}
+
+/// What it is told before it writes.
+fn Cohere.told(m: Cohere, language: str) -> Vec<u64> {
+    let ask = m.before.clone()
+    ask.push(if m.find("<|$language|>") is .Some(id) { id } else { m.find("<|unklang|>") ?? m.before[0] })
+    ask
+}
+
+/// Does it write several sounds at a time?
+pub fn Cohere.together(m: Cohere) -> bool { m.pen.len() == 0 }
+
+/// What is said in each part of `x` of the line, on the graphics card; `vad` finds those that are not there yet.
+/// Empty when the card gave up.
+pub fn Cohere.hear_all(m: Cohere, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], language: str, hotwords: [str]) -> Vec<str> needs { ears.card.Cards, std.tasks.Tasks } {
+    let bias = ears.bias.Bias.new(m.names, hotwords)
+    let told = m.told(language)
+    let ask = ears.card.Ask { start: told[0], tongues: false, tongue: .None, task: told[1..].to_vec(), end: m.end, most: MOST, once: true, rest: 0, favour: if bias.is_empty() { Vec.new() } else { [bias] } }
+    let out: Vec<str> = []
+    let .Some(wrote) = ears.card.Cards.write_fast(m.ear.card[0], m.ear, x, mut line, vad, ask) else { return out }
+    for w in wrote { out.push(m.spell(ears.writer.unlooped(w.said))) }
+    out
 }
 
 /// The text of these pieces; what has no piece is written byte after byte, as `<0xE2>`.
@@ -186,29 +217,29 @@ pub fn Cohere.load(g: ears.gguf.Gguf, b: [u8]) -> Cohere needs { ears.card.Cards
     let wide = g.setting("$s.d_ff", 32, 16384)?
     let all = g.setting("$s.vocab_size", 100, 1 << 20)?
     if heads % few != 0 || e % 8 != 0 || g.pieces.len() < all || g.setting("$s.cross_n_heads", 1, 64)? != heads { fail ears.tensors.shape() }
-    let blocks: Vec<Block> = []
-    for l in 0..g.setting("$s.n_layers", 1, 128)? {
-        let k = "dec.blocks.$l"
-        blocks.push(Block {
-            own: Look.load(g, b, "$k.norm_self", "$k.self_attn", d, few, heads, e)?,
-            cross: Look.load(g, b, "$k.norm_cross", "$k.cross_attn", d, heads, heads, e)?,
-            norm: ears.fast.Norm.load(g, b, "$k.norm_ff", d)?,
-            up: g.linears(b, ["$k.ffn.gate_proj", "$k.ffn.up_proj"], wide, d)?,
-            down: g.linear(b, "$k.ffn.down_proj", d, wide)?,
+    let pen: Vec<Pen> = []
+    if ear.card.len() == 0 {
+        let blocks: Vec<Block> = []
+        for l in 0..g.setting("$s.n_layers", 1, 128)? {
+            let k = "dec.blocks.$l"
+            blocks.push(Block {
+                own: Look.load(g, b, "$k.norm_self", "$k.self_attn", d, few, heads, e)?,
+                cross: Look.load(g, b, "$k.norm_cross", "$k.cross_attn", d, heads, heads, e)?,
+                norm: ears.fast.Norm.load(g, b, "$k.norm_ff", d)?,
+                up: g.linears(b, ["$k.ffn.gate_proj", "$k.ffn.up_proj"], wide, d)?,
+                down: g.linear(b, "$k.ffn.down_proj", d, wide)?,
+            })
+        }
+        pen.push(Pen {
+            heard: ears.fast.Norm.load(g, b, "enc.final_norm", ear.d)?,
+            bridge: g.linear(b, "enc_dec_proj", d, ear.d)?,
+            blocks,
+            last: ears.fast.Norm.load(g, b, "dec.final_norm", d)?,
+            pieces: g.bytes(b, "dec.embed.token", all, d)?,
+            heads,
         })
     }
-    let m = Cohere {
-        heard: ears.fast.Norm.load(g, b, "enc.final_norm", ear.d)?,
-        bridge: g.linear(b, "enc_dec_proj", d, ear.d)?,
-        ear,
-        blocks,
-        last: ears.fast.Norm.load(g, b, "dec.final_norm", d)?,
-        pieces: g.bytes(b, "dec.embed.token", all, d)?,
-        heads,
-        names: g.pieces.clone(),
-        before: Vec.new(),
-        end: g.setting("tokenizer.ggml.eos_token_id", 1, all - 1)?,
-    }
+    let m = Cohere { ear, pen, names: g.pieces.clone(), before: Vec.new(), end: g.setting("tokenizer.ggml.eos_token_id", 1, all - 1)? }
     // its form: marks and capitals, and what is said without the "uh" and the words said twice
     let before: Vec<u64> = []
     for k in ["▁", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|clean|>"] {

@@ -119,7 +119,7 @@ Times are for the text once the model is loaded. Most of the gap on short voices
 <details>
 <summary><strong>On a Mac</strong></summary>
 
-A Mac with an Apple processor can run Whisper whole, and the encoders of Parakeet and Canary, on its graphics card, through Metal. Canary's is the same as Parakeet's, and has not been timed there. TinyASR and Cohere Transcribe stay on the processor. This is for apps that take the engine in: `bench/mac.blood` shows how to ask for the card. The `blood-stt` command itself stays on the processor for now.
+A Mac with an Apple processor runs Whisper, Canary and Cohere Transcribe whole, and the encoder of Parakeet, on its graphics card, through Metal. The `blood-stt` command does it by itself; `card=no` keeps it on the processor. An app that takes the engine in asks for the card as `bench/mac.blood` does. TinyASR stays on the processor.
 
 Parakeet v3 in 8 bits on a Mac mini M4, from the start of the program to the text, median of nine:
 
@@ -172,7 +172,7 @@ On the graphics card of a Mac, a recording is cut where nobody speaks, and 24 pi
 | Words wrong, of 6,825 | 3.14&nbsp;% |
 | Memory at most | 325&nbsp;MB |
 
-The file is `ggml-base.en.bin`, and the day 30 December 2026. Each recording had a program of its own, from its start to its text; median of three. The voices are five readers of [LibriSpeech](https://www.openslr.org/12), in English. The very first start after a program is put on a Mac takes longer, 2.1&nbsp;s here. This is for apps that take the engine in, as `bench/mac.blood` does: the `blood-stt` command stays on the processor.
+The file is `ggml-base.en.bin`, and the day 30 December 2026. Each recording had a program of its own, from its start to its text; median of three. The voices are five readers of [LibriSpeech](https://www.openslr.org/12), in English. The very first start after a program is put on a Mac takes longer, 2.1&nbsp;s here.
 
 <a id="between-them"></a>
 

@@ -12,6 +12,16 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
     provide { std.tasks.PoolTasks, ears.par.Few(4), ears_metal.Metal, ears_metal.Mac(ears_metal.Pool.new()) } { run(a)? }
 }
 
+/// What each part of a model that writes takes: hearing, then writing one piece after the other.
+fn writes(m: ears.large.Large, x: [f32]) -> str needs { std.sys.Clock, std.tasks.Tasks, ears.card.Cards } {
+    let t = std.sys.Clock.now()
+    let n = if m.kind is .Cohere(c) { c.ear.hear(x).1 } else if m.kind is .Canary(c) { c.ear.hear(x).1 } else { 0 }
+    let t1 = std.sys.Clock.now()
+    let said = if m.kind is .Cohere(c) { c.hear(x, m.language) } else if m.kind is .Canary(c) { c.hear(x, m.language) } else { "" }
+    let t2 = std.sys.Clock.now()
+    "  bands and encoder ${ms(t1 - t)}, all of it ${ms(t2 - t1)} ($n rows, ${said.len()} letters)"
+}
+
 pub fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ears.card.Cards } fails { std.sys.IoError, ears.tensors.Wrong } {
     let t = std.sys.Clock.now()
     let why = ears.card.Cards.wrong()
@@ -23,6 +33,14 @@ pub fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks
     let t3 = std.sys.Clock.now()
     let m = ears.large.open(a[0], v)?
     std.sys.Stdio.eprintln("voice detector ${ms(t3 - t2)}, all of the model ${ms(std.sys.Clock.now() - t3)}")
+    if !(m.kind is .Fast(_)) {
+        for path in a[2..] {
+            if path.starts_with("language=") { m.language = path.replace("language=", ""); continue }
+            let x = ears.voice.sound(path)?
+            std.sys.Stdio.eprintln("$path: encoder on the ${if m.away() == "" { "graphics card" } else { "processor" }}")
+            for _ in 0..5 { std.sys.Stdio.eprintln(writes(m, x[..std.num.min(x.len(), 480000)])) }
+        }
+    }
     if m.kind is .Fast(f) {
         for path in a[2..] {
             let x = ears.voice.sound(path)?

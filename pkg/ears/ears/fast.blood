@@ -4,7 +4,7 @@
 namespace ears.fast
 
 /// Samples from one frame of sound to the next, and frames of sound for one of the encoder.
-const HOP: u64 = 160
+pub const HOP: u64 = 160
 const DOWN: u64 = 8
 const FFT: u64 = 512
 /// The most pieces of words one frame may say.
@@ -403,7 +403,7 @@ fn Sub.run(s: Sub, x: [f32], t: u64, f: u64) -> Vec<f32> needs { std.tasks.Tasks
 }
 
 /// The bands of the sound every 10 ms, each brought to mean 0 and variance 1 over the whole piece.
-fn Ear.sounds(m: Ear, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn Ear.sounds(m: Ear, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let n = x.len() / HOP
     let bins = m.bands.len()
     let out = Vec.filled<f32>(n * bins, 0.0)

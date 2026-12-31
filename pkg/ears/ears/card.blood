@@ -13,8 +13,9 @@ pub struct Card {
 pub struct Place { pub card: Vec<Card>, pub wrong: str }
 
 /// How to write: the first piece, those told after it (`tongue`: the language, or none for the model to choose),
-/// the one that ends, and the most of them; `rest`: the frames of silence heard after each sound.
-pub struct Ask { pub start: u64, pub tongues: bool, pub tongue: Option<u64>, pub task: Vec<u64>, pub end: u64, pub most: u64, pub once: bool, pub rest: u64 }
+/// the one that ends, and the most of them; `once`: also when it says something twice; `rest`: the frames of silence
+/// Whisper hears after each sound; `favour`: words to favour, one list or none.
+pub struct Ask { pub start: u64, pub tongues: bool, pub tongue: Option<u64>, pub task: Vec<u64>, pub end: u64, pub most: u64, pub once: bool, pub rest: u64, pub favour: Vec<ears.bias.Bias> }
 
 /// The language chosen and the pieces; `again`: it said something twice and was stopped there.
 @derive(std.Default)
@@ -29,6 +30,10 @@ pub shareable service Cards {
     /// What is said in each part of `x` of the line, several at a time, `ear` giving their bands and `vad` finding
     /// those that are not there yet. None: the card gave up.
     fn write(m: Card, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: Ask) -> Option<Vec<Wrote>>
+    /// The same for Canary and Cohere Transcribe.
+    fn write_fast(m: Card, ear: ears.fast.Ear, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: Ask) -> Option<Vec<Wrote>>
+    /// Whether it stopped once before the end (no more memory, most of the time): what came back then is empty.
+    fn gave_up() -> bool
     /// Gives back all that the card was holding. The model cannot hear after that.
     fn free(mut m: Card)
     /// Why there is no card to use; "" when there is one.
@@ -40,6 +45,8 @@ pub layer Cards.No: Cards {
     fn load(_g: ears.gguf.Gguf, _b: [u8], _s: str) -> Place { Place { card: Vec.new(), wrong: "not asked for" } }
     fn run(_m: Card, _x: [f32], _t: u64) -> Option<Vec<f32>> { .None }
     fn write(_m: Card, _ear: ears.whisper.Whisper, _x: [f32], mut _line: ears.line.Line, _vad: [ears.vad.Vad], _ask: Ask) -> Option<Vec<Wrote>> { .None }
+    fn write_fast(_m: Card, _ear: ears.fast.Ear, _x: [f32], mut _line: ears.line.Line, _vad: [ears.vad.Vad], _ask: Ask) -> Option<Vec<Wrote>> { .None }
+    fn gave_up() -> bool { false }
     fn free(mut _m: Card) {}
     fn wrong() -> str { "not asked for" }
 }
