@@ -71,12 +71,12 @@ pub shareable extern service Metal {
 
 /// Holds loaded Metal encoders indexed by opaque `ears.card.Card` handles.
 pub struct Pool {
-    priv slots: std.sync.Shared<std.sync.Mutex<Vec<Option<MetalCard>>>>,
+    priv slots: std.sync.Shared<std.sync.Mutex<Vec<Option<std.sync.Shared<MetalCard>>>>>,
 }
 
 /// Creates an empty Metal card pool.
 pub fn Pool.new() -> Pool {
-    Pool { slots: std.sync.Shared.new_mutex(Vec.new()) }
+    Pool { slots: std.sync.Shared.new_mutex(Vec.new_linear<Option<std.sync.Shared<MetalCard>>>()) }
 }
 
 /// Shares this pool handle across tasks/layers.
@@ -88,10 +88,8 @@ pub fn Pool.share(p: Pool) -> Pool {
 pub fn Pool.close(move p: Pool) needs { Metal } {
     let Pool { slots } = move p
     std.sync.Shared.release_mutex_with(move slots) { move vec =>
-        for i in 0..vec.len() {
-            if std.mem.replace(mut vec[i], .None) is .Some(card) {
-                card.free()
-            }
+        Vec.drain_with(move vec) { move slot =>
+            if move slot is .Some(card) { let_go(move card) }
         }
     }
 }
@@ -99,10 +97,34 @@ pub fn Pool.close(move p: Pool) needs { Metal } {
 fn Pool.insert(p: Pool, move card: MetalCard) -> ears.card.Card {
     let id = std.sync.Shared.with_mutex(p.slots) { mut slots =>
         let idx = slots.len()
-        slots.push(.Some(move card))
+        slots.push_linear(.Some(std.sync.Shared.new(move card)))
         idx
     }
     ears.card.Card { id }
+}
+
+/// The card of `m`, for as long as it is held: the pool is locked only while it is looked up, so that several sounds
+/// can be on their way to the card at once. Give it back with `let_go`.
+fn Pool.held(p: Pool, m: ears.card.Card) -> Option<std.sync.Shared<MetalCard>> {
+    std.sync.Shared.with_mutex(p.slots) { slots =>
+        if m.id < slots.len() {
+            if slots[m.id] is .Some(card) { Option.Some(card.share()) } else { Option.None<std.sync.Shared<MetalCard>> }
+        } else {
+            Option.None<std.sync.Shared<MetalCard>>
+        }
+    }
+}
+
+/// The card of `m`, which the pool no longer has.
+fn Pool.taken(p: Pool, m: ears.card.Card) -> Option<std.sync.Shared<MetalCard>> {
+    std.sync.Shared.with_mutex(p.slots) { mut slots =>
+        if m.id < slots.len() { std.mem.replace(mut slots[m.id], .None) } else { Option.None<std.sync.Shared<MetalCard>> }
+    }
+}
+
+/// What the card was holding goes with the last who held it.
+fn let_go(move card: std.sync.Shared<MetalCard>) needs { Metal } {
+    std.sync.Shared.release_with(move card) { move c => c.free() }
 }
 
 /// On the graphics card of a Mac with an Apple processor, when the model can be there.
@@ -121,40 +143,29 @@ pub layer Mac(move pool: Pool): ears.card.Cards needs { Metal, std.tasks.Tasks }
         ears.card.Place { card: [handle], wrong: "" }
     }
     fn run(m: ears.card.Card, x: [f32], t: u64) -> Option<Vec<f32>> {
-        let res: Option<Vec<f32>> = std.sync.Shared.with_mutex(pool.slots) { slots =>
-            if m.id < slots.len() {
-                if slots[m.id] is .Some(card) { card.run(x, t) } else { Option.None<Vec<f32>> }
-            } else {
-                Option.None<Vec<f32>>
-            }
+        if pool.held(m) is .Some(held) {
+            let rows = std.sync.Shared.with(held) { card => card.run(x, t) }
+            let_go(move held)
+            return rows
         }
-        res
+        .None
     }
     fn write(m: ears.card.Card, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: ears.card.Ask) -> Option<Vec<ears.card.Wrote>> {
-        let res: Option<Vec<ears.card.Wrote>> = std.sync.Shared.with_mutex(pool.slots) { slots =>
-            if m.id < slots.len() {
-                if slots[m.id] is .Some(card) {
-                    if card.part is .Whisper(f) {
-                        if f.pen.len() > 0 { card.write(f, f.pen[0], ear, x, mut line, vad, ask) } else { Option.None<Vec<ears.card.Wrote>> }
-                    } else {
-                        Option.None<Vec<ears.card.Wrote>>
-                    }
+        if pool.held(m) is .Some(held) {
+            let wrote = std.sync.Shared.with(held) { card =>
+                if card.part is .Whisper(f) {
+                    if f.pen.len() > 0 { card.write(f, f.pen[0], ear, x, mut line, vad, ask) } else { Option.None<Vec<ears.card.Wrote>> }
                 } else {
                     Option.None<Vec<ears.card.Wrote>>
                 }
-            } else {
-                Option.None<Vec<ears.card.Wrote>>
             }
+            let_go(move held)
+            return wrote
         }
-        res
+        .None
     }
     fn free(mut m: ears.card.Card) {
-        let taken: Option<MetalCard> = std.sync.Shared.with_mutex(pool.slots) { mut slots =>
-            if m.id < slots.len() { std.mem.replace(mut slots[m.id], .None) } else { Option.None<MetalCard> }
-        }
-        if taken is .Some(card) {
-            card.free()
-        }
+        if pool.taken(m) is .Some(card) { let_go(move card) }
     }
     fn wrong() -> str {
         let _ = steps(need(Metal.device(), "no graphics card") catch { e => return e.why }) catch { e => return e.why }
