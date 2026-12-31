@@ -9,7 +9,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
         std.sys.Stdio.eprintln("card <model.gguf> <voice detector> <wav>...")
         return
     }
-    provide { std.tasks.PoolTasks, ears.par.Few(4), ears.card.Metal, ears.card.Cards.Mac } { run(a)? }
+    provide { std.tasks.PoolTasks, ears.par.Few(4), ears_metal.Metal, ears_metal.Mac(ears_metal.Pool.new()) } { run(a)? }
 }
 
 pub fn run(a: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ears.card.Cards } fails { std.sys.IoError, ears.tensors.Wrong } {

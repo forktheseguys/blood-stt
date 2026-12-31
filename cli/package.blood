@@ -1,0 +1,11 @@
+Package {
+    name: "blood-stt"
+    version: "0.1.2"
+    entry: "ears.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "ears", source: .Path { path: "../pkg/ears" }, caps: [.Clock, .Fs, .Scheduler] }
+        Dep { name: "ears_metal", source: .Path { path: "../pkg/ears_metal" }, allow_ffi: true, caps: [.Clock, .Fs, .Scheduler] }
+    ]
+    ffi: Ffi {}
+}

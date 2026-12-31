@@ -1,0 +1,74 @@
+//! Backend-agnostic GPU accelerator interface (`Cards`), opaque handle (`Card`), and shared
+//! sinusoidal relative-position table (`waves`). Pure Blood with zero FFI; hardware backends
+//! (such as `ears_metal`) implement `Cards` in a separate package.
+namespace ears.card
+
+/// An opaque handle to an encoder loaded onto a graphics card, owned by the active `Cards` layer.
+@derive(Copy)
+pub struct Card {
+    pub id: u64,
+}
+
+/// An encoder on the card, or why it cannot be there.
+pub struct Place { pub card: Vec<Card>, pub wrong: str }
+
+/// How to write: the first piece, those told after it (`tongue`: the language, or none for the model to choose),
+/// the one that ends, and the most of them; `rest`: the frames of silence heard after each sound.
+pub struct Ask { pub start: u64, pub tongues: bool, pub tongue: Option<u64>, pub task: Vec<u64>, pub end: u64, pub most: u64, pub once: bool, pub rest: u64 }
+
+/// The language chosen and the pieces; `again`: it said something twice and was stopped there.
+@derive(std.Default)
+pub struct Wrote { pub tongue: u64 = 0, pub said: Vec<u64> = Vec.new(), pub again: bool = false }
+
+/// Where an encoder is computed.
+pub shareable service Cards {
+    /// The encoder whose settings start with `s`, of the GGUF file `g.path` whose bytes are `b`.
+    fn load(g: ears.gguf.Gguf, b: [u8], s: str) -> Place
+    /// The encoder's rows for `x`, `t` rows of bands. None: the card gave up.
+    fn run(m: Card, x: [f32], t: u64) -> Option<Vec<f32>>
+    /// What is said in each part of `x` of the line, several at a time, `ear` giving their bands and `vad` finding
+    /// those that are not there yet. None: the card gave up.
+    fn write(m: Card, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: Ask) -> Option<Vec<Wrote>>
+    /// Gives back all that the card was holding. The model cannot hear after that.
+    fn free(mut m: Card)
+    /// Why there is no card to use; "" when there is one.
+    fn wrong() -> str
+}
+
+/// On the processor.
+pub layer Cards.No: Cards {
+    fn load(_g: ears.gguf.Gguf, _b: [u8], _s: str) -> Place { Place { card: Vec.new(), wrong: "not asked for" } }
+    fn run(_m: Card, _x: [f32], _t: u64) -> Option<Vec<f32>> { .None }
+    fn write(_m: Card, _ear: ears.whisper.Whisper, _x: [f32], mut _line: ears.line.Line, _vad: [ears.vad.Vad], _ask: Ask) -> Option<Vec<Wrote>> { .None }
+    fn free(mut _m: Card) {}
+    fn wrong() -> str { "not asked for" }
+}
+
+/// The waves that stand for how far apart two frames are, from t - 1 to 1 - t.
+pub fn waves(t: u64, d: u64) -> Vec<f32> {
+    let far = Vec.filled<f32>((2 * t - 1) * d, 0.0)
+    let turn_s: Vec<f64> = []
+    let turn_c: Vec<f64> = []
+    for j in 0..d / 2 {
+        let step = (-(2 * j).to_f64() * (10000.0f64).ln() / d.to_f64()).exp()
+        turn_s.push(step.sin())
+        turn_c.push(step.cos())
+    }
+    // each frame further is one more turn of the last; frames on the other side are the same waves, the sines upside down
+    let s = Vec.filled<f64>(d / 2, 0.0)
+    let c = Vec.filled<f64>(d / 2, 1.0)
+    for at in 0..t {
+        let here = (t - 1 - at) * d
+        let there = (t - 1 + at) * d
+        for j in 0..d / 2 {
+            far[there + 2 * j] = (-s[j]).to_f32()
+            far[there + 2 * j + 1] = c[j].to_f32()
+            far[here + 2 * j] = s[j].to_f32()
+            far[here + 2 * j + 1] = c[j].to_f32()
+            let next = s[j] * turn_c[j] + c[j] * turn_s[j]
+            c[j] = c[j] * turn_c[j] - s[j] * turn_s[j]
+            s[j] = next
+        }
+    }
+    far
+}

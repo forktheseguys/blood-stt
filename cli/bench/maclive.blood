@@ -3,5 +3,5 @@ namespace bench.maclive
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ears.tensors.Wrong, std.Malformed, std.Overflow } {
     let a = std.os.args()
-    provide { std.tasks.PoolTasks, ears.par.Few(std.num.parse_u64(a[2])?), ears.card.Metal, ears.card.Cards.Mac } { bench.pause.run(a)? }
+    provide { std.tasks.PoolTasks, ears.par.Few(std.num.parse_u64(a[2])?), ears_metal.Metal, ears_metal.Mac(ears_metal.Pool.new()) } { bench.pause.run(a)? }
 }
