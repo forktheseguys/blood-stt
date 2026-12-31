@@ -185,6 +185,7 @@ pub fn words(m: ears.session.Models, x: [f32], lang: u64, beam: u64) -> str need
 
 /// The same words, with when they were said.
 pub fn timed(m: ears.session.Models, x: [f32], lang: u64, beam: u64) -> Vec<ears.text.Word> needs { std.tasks.Tasks } {
+    let x = ended(x)
     let f = Found.new(false)
     f.more(m.vad, m.asr.vad_on, m.asr.vad_off, x, x.len() / ears.vad.CHUNK)
     let speech = f.speech
@@ -240,6 +241,26 @@ pub fn skipped(words: [ears.text.Word], speech: [bool]) -> Vec<(u64, u64, u64)> 
     out
 }
 
+/// The recognizer hears the last voice, then always as much: `QUIET` frames of what follows it, and silence up to `END`.
+/// Otherwise the same voice may be written differently when the sound goes on a little longer after it.
+const QUIET: u64 = 4
+const END: u64 = 14
+
+/// `x` with a silence after it: its last frame is whole, and the voice detector sees the voice end.
+fn ended(x: [f32]) -> Vec<f32> {
+    let out = x.to_vec()
+    for _ in 0..(QUIET + 5) * FRAME - x.len() % FRAME { out.push(0.0) }
+    out
+}
+
+/// Where a piece that goes from frame `from` to the end of the sound stops, and how much silence comes after it.
+fn last(speech: [bool], from: u64) -> (u64, u64) {
+    let to = speech.len()
+    while to > from && !speech[to - 1] { to -= 1 }
+    let kept = std.num.min(QUIET, speech.len() - to)
+    (to + kept, (END - kept) * FRAME)
+}
+
 /// The pieces, each with where its words end: where the next one begins. A last word is often written in the silence
 /// after it, past the cut.
 fn shared(cuts: [(u64, u64)], all: u64) -> Vec<(u64, u64, u64)> {
@@ -251,8 +272,8 @@ fn shared(cuts: [(u64, u64)], all: u64) -> Vec<(u64, u64, u64)> {
 /// The words from frame `a` to `until`, heard with `before` frames ahead of them, up to a little after `b`.
 fn piece(m: ears.session.Models, x: [f32], speech: [bool], a: u64, b: u64, until: u64, before: u64, lang: u64, beam: u64) -> Vec<ears.text.Word> needs { std.tasks.Tasks } {
     let from = if a > before { a - before } else { 0 }
-    let to = std.num.min(b + AFTER, speech.len())
-    let (sound, map) = ears.session.without_silence(x[from * FRAME..to * FRAME], speech[from..to], from.to_i64(), ears.session.TAIL)
+    let (to, tail) = if b + AFTER < speech.len() { (b + AFTER, ears.session.TAIL) } else { last(speech, from) }
+    let (sound, map) = ears.session.without_silence(x[from * FRAME..to * FRAME], speech[from..to], from.to_i64(), tail)
     let out: Vec<ears.text.Word> = []
     if map.len() == 0 { return out }
     let tokens = m.asr.full(sound, lang, beam)
@@ -295,6 +316,20 @@ test "a noise before a voice said aloud is not a voice, a whisper is" {
     for i in 0..10 { doubts[i] = 1 }
     f.no_room(0, doubts, alone)
     assert f.steps[5] && f.steps[30] && !f.steps[60] && !f.steps[149] && f.steps[150]
+}
+test "a silence at the end changes nothing" {
+    let voice: Vec<bool> = [false, true, true, true]
+    for n in QUIET..60u64 {
+        let speech = voice.clone()
+        for _ in 0..n { speech.push(false) }
+        assert last(speech, 0) == (4 + QUIET, (END - QUIET) * FRAME)
+    }
+    assert last(voice, 0) == (4, END * FRAME)
+    assert last([false, false, false, false, false, false], 1) == (5, (END - QUIET) * FRAME)
+    for n in [0u64, 1, 639, 640, 34404] {
+        let x = ended(Vec.filled<f32>(n, 0.5))
+        assert x.len() % FRAME == 0 && x.len() >= n + (QUIET + 4) * FRAME
+    }
 }
 test "no moment is left between two pieces" {
     assert shared([(100, 515), (530, 1112), (1112, 1400)], 1500) == [(100, 515, 530), (530, 1112, 1112), (1112, 1400, 1500)]
