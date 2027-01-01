@@ -1,7 +1,10 @@
 Package {
-    name: "blood-stt"
+    name: "ears_metal"
     version: "0.1.2"
-    entry: "ears.main"
+    caps: [.Clock, .Fs, .Scheduler]
+    deps: [
+        Dep { name: "ears", source: .Path { path: "../ears" }, caps: [.Clock, .Fs, .Scheduler] }
+    ]
     ffi: Ffi {
         symbols: ["MTLCreateSystemDefaultDevice", "objc_getClass", "sel_registerName", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_msgSend", "memcpy", "open", "close", "mmap", "munmap"]
     }

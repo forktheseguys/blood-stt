@@ -1,0 +1,6 @@
+Package {
+    name: "ears"
+    version: "0.1.2"
+    caps: [.Clock, .Fs, .Scheduler]
+    test_caps: [.Clock, .Fs, .Scheduler]
+}

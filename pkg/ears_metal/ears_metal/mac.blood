@@ -1,7 +1,7 @@
 //! The graphics card of a Mac, called through Metal: the encoders of `ears.fast` and `ears.whisper`, and what writes
 //! the words of the second, computed there. The weights are read where the file is, without a copy; what is
 //! computed is in `ears.kernels`.
-namespace ears.card
+namespace ears_metal
 
 // A thing of Metal's (an object, a class or a selector) is its address; 0 is none.
 
@@ -34,7 +34,7 @@ const JOB: u64 = 56
 @repr(C) @derive(Copy)
 struct Out { at: u64 }
 
-shareable extern service Metal {
+pub shareable extern service Metal {
     // Nothing here may give back a float: LLVM would then take every other answer of the same function for one.
     fn device() -> u64 = "MTLCreateSystemDefaultDevice"
     fn class(name: std.ffi.CStr) -> u64 = "objc_getClass"
@@ -69,48 +69,93 @@ shareable extern service Metal {
     fn unmap(at: u64, n: u64) -> i32 = "munmap"
 }
 
-/// An encoder on the card, or why it cannot be there.
-pub struct Place { pub card: Vec<Card>, pub wrong: str }
-
-/// Where an encoder is computed.
-pub shareable service Cards {
-    /// The encoder whose settings start with `s`, of the GGUF file `g.path` whose bytes are `b`.
-    fn load(g: ears.gguf.Gguf, b: [u8], s: str) -> Place
-    /// The encoder's rows for `x`, `t` rows of bands. None: the card gave up.
-    fn run(m: Card, x: [f32], t: u64) -> Option<Vec<f32>>
-    /// What is said in each part of `x` of the line, several at a time, `ear` giving their bands and `vad` finding
-    /// those that are not there yet. None: the card gave up.
-    fn write(m: Card, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: Ask) -> Option<Vec<Wrote>>
-    /// Gives back all that the card was holding. The model cannot hear after that.
-    fn free(mut m: Card)
-    /// Why there is no card to use; "" when there is one.
-    fn wrong() -> str
+/// Holds loaded Metal encoders indexed by opaque `ears.card.Card` handles.
+pub struct Pool {
+    priv slots: std.sync.Shared<std.sync.Mutex<Vec<Option<MetalCard>>>>,
 }
 
-/// On the processor.
-pub layer Cards.No: Cards {
-    fn load(_g: ears.gguf.Gguf, _b: [u8], _s: str) -> Place { Place { card: Vec.new(), wrong: "not asked for" } }
-    fn run(_m: Card, _x: [f32], _t: u64) -> Option<Vec<f32>> { .None }
-    fn write(_m: Card, _ear: ears.whisper.Whisper, _x: [f32], mut _line: ears.line.Line, _vad: [ears.vad.Vad], _ask: Ask) -> Option<Vec<Wrote>> { .None }
-    fn free(mut _m: Card) {}
-    fn wrong() -> str { "not asked for" }
+/// Creates an empty Metal card pool.
+pub fn Pool.new() -> Pool {
+    Pool { slots: std.sync.Shared.new_mutex(Vec.new()) }
+}
+
+/// Shares this pool handle across tasks/layers.
+pub fn Pool.share(p: Pool) -> Pool {
+    Pool { slots: p.slots.share() }
+}
+
+/// Releases the pool handle and frees any remaining Metal cards if this is the final reference.
+pub fn Pool.close(move p: Pool) needs { Metal } {
+    let Pool { slots } = move p
+    std.sync.Shared.release_mutex_with(move slots) { move vec =>
+        for i in 0..vec.len() {
+            if std.mem.replace(mut vec[i], .None) is .Some(card) {
+                card.free()
+            }
+        }
+    }
+}
+
+fn Pool.insert(p: Pool, move card: MetalCard) -> ears.card.Card {
+    let id = std.sync.Shared.with_mutex(p.slots) { mut slots =>
+        let idx = slots.len()
+        slots.push(.Some(move card))
+        idx
+    }
+    ears.card.Card { id }
 }
 
 /// On the graphics card of a Mac with an Apple processor, when the model can be there.
-pub layer Cards.Mac: Cards needs { Metal, std.tasks.Tasks } {
-    fn load(g: ears.gguf.Gguf, b: [u8], s: str) -> Place {
-        if g.path == "" { return Place { card: Vec.new(), wrong: "not asked for" } }
-        if g.word("$s.norm", "") == "rms_norm" { return Place { card: Vec.new(), wrong: "this model is not written for the graphics card" } }
+pub layer Mac(move pool: Pool): ears.card.Cards needs { Metal, std.tasks.Tasks } {
+    defer Pool.close(move pool)
+    fn load(g: ears.gguf.Gguf, b: [u8], s: str) -> ears.card.Place {
+        if g.path == "" { return ears.card.Place { card: Vec.new(), wrong: "not asked for" } }
+        if g.word("$s.norm", "") == "rms_norm" { return ears.card.Place { card: Vec.new(), wrong: "this model is not written for the graphics card" } }
         // the card reads its kernels while the weights are looked up
         let done = std.tasks.par_map_dynamic([true, false], 1) { kernels => half(kernels, g, b, s) }
-        for i in 0u64..2 { if done[i].wrong != "" { return Place { card: Vec.new(), wrong: done[i].wrong.clone() } } }
-        let card = std.mem.take(mut done[1].card)
-        card[0].steps = std.mem.take(mut done[0].steps)
-        Place { card, wrong: "" }
+        for i in 0u64..2 { if done[i].wrong != "" { return ears.card.Place { card: Vec.new(), wrong: done[i].wrong.clone() } } }
+        let cards = std.mem.take(mut done[1].card)
+        cards[0].steps = std.mem.take(mut done[0].steps)
+        let card = cards.pop() catch { _ => return ears.card.Place { card: Vec.new(), wrong: "failed to load card" } }
+        let handle = pool.insert(move card)
+        ears.card.Place { card: [handle], wrong: "" }
     }
-    fn run(m: Card, x: [f32], t: u64) -> Option<Vec<f32>> { m.run(x, t) }
-    fn write(m: Card, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: Ask) -> Option<Vec<Wrote>> { if m.part is .Whisper(f) { if f.pen.len() > 0 { return m.write(f, f.pen[0], ear, x, mut line, vad, ask) } }; .None }
-    fn free(mut m: Card) { m.free() }
+    fn run(m: ears.card.Card, x: [f32], t: u64) -> Option<Vec<f32>> {
+        let res: Option<Vec<f32>> = std.sync.Shared.with_mutex(pool.slots) { slots =>
+            if m.id < slots.len() {
+                if slots[m.id] is .Some(card) { card.run(x, t) } else { Option.None<Vec<f32>> }
+            } else {
+                Option.None<Vec<f32>>
+            }
+        }
+        res
+    }
+    fn write(m: ears.card.Card, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: ears.card.Ask) -> Option<Vec<ears.card.Wrote>> {
+        let res: Option<Vec<ears.card.Wrote>> = std.sync.Shared.with_mutex(pool.slots) { slots =>
+            if m.id < slots.len() {
+                if slots[m.id] is .Some(card) {
+                    if card.part is .Whisper(f) {
+                        if f.pen.len() > 0 { card.write(f, f.pen[0], ear, x, mut line, vad, ask) } else { Option.None<Vec<ears.card.Wrote>> }
+                    } else {
+                        Option.None<Vec<ears.card.Wrote>>
+                    }
+                } else {
+                    Option.None<Vec<ears.card.Wrote>>
+                }
+            } else {
+                Option.None<Vec<ears.card.Wrote>>
+            }
+        }
+        res
+    }
+    fn free(mut m: ears.card.Card) {
+        let taken: Option<MetalCard> = std.sync.Shared.with_mutex(pool.slots) { mut slots =>
+            if m.id < slots.len() { std.mem.replace(mut slots[m.id], .None) } else { Option.None<MetalCard> }
+        }
+        if taken is .Some(card) {
+            card.free()
+        }
+    }
     fn wrong() -> str {
         let _ = steps(need(Metal.device(), "no graphics card") catch { e => return e.why }) catch { e => return e.why }
         ""
@@ -118,14 +163,14 @@ pub layer Cards.Mac: Cards needs { Metal, std.tasks.Tasks } {
 }
 
 /// What one of the two halves of a load found.
-struct Half { steps: Vec<u64>, card: Vec<Card>, wrong: str }
+struct Half { steps: Vec<u64>, card: Vec<MetalCard>, wrong: str }
 
 fn half(kernels: bool, g: ears.gguf.Gguf, b: [u8], s: str) -> Half needs { Metal, std.tasks.Tasks } {
     let out = Half { steps: Vec.new(), card: Vec.new(), wrong: "" }
     let pool = Metal.enter()
     defer Metal.leave(pool)
     out.wrong = try {
-        if kernels { out.steps = steps(need(Metal.device(), "no graphics card")?)? } else { out.card.push(Card.load(g, b, s)?) }
+        if kernels { out.steps = steps(need(Metal.device(), "no graphics card")?)? } else { out.card.push(MetalCard.load(g, b, s)?) }
         ""
     } catch { e => e.why }
     out
@@ -160,7 +205,7 @@ struct Layer {
 }
 
 /// An encoder on the card.
-pub struct Card {
+struct MetalCard {
     device: u64,
     queue: u64,
     steps: Vec<u64>,
@@ -218,16 +263,10 @@ struct Pen {
     wide: u64,
 }
 
-/// How to write: the first piece, those told after it (`tongue`: the language, or none for the model to choose),
-/// the one that ends, and the most of them; `rest`: the frames of silence heard after each sound.
-pub struct Ask { pub start: u64, pub tongues: bool, pub tongue: Option<u64>, pub task: Vec<u64>, pub end: u64, pub most: u64, pub once: bool, pub rest: u64 }
 
 /// Frames of bands for so many samples, an even number of them: a row for two.
-fn Ask.frames(ask: Ask, samples: u64) -> u64 { std.num.min(samples / ears.whisper.HOP + ask.rest, ears.whisper.FULL) / 2 * 2 }
+fn ask_frames(ask: ears.card.Ask, samples: u64) -> u64 { std.num.min(samples / ears.whisper.HOP + ask.rest, ears.whisper.FULL) / 2 * 2 }
 
-/// The language chosen and the pieces; `again`: it said something twice and was stopped there.
-@derive(std.Default)
-pub struct Wrote { pub tongue: u64 = 0, pub said: Vec<u64> = Vec.new(), pub again: bool = false }
 
 /// A layer where every row looks at every row, wherever they are.
 @derive(Copy)
@@ -446,7 +485,7 @@ fn seen(path: str, long: u64) -> u64 needs { Metal, std.mem.Arena } fails { ears
 }
 
 /// All but its steps.
-fn Card.load(g: ears.gguf.Gguf, b: [u8], s: str) -> Card needs { Metal } fails { ears.tensors.Wrong } {
+fn MetalCard.load(g: ears.gguf.Gguf, b: [u8], s: str) -> MetalCard needs { Metal } fails { ears.tensors.Wrong } {
     provide { std.mem.Arena } {
         let pool = Metal.enter()
         defer Metal.leave(pool)
@@ -475,7 +514,7 @@ fn Card.load(g: ears.gguf.Gguf, b: [u8], s: str) -> Card needs { Metal } fails {
             for v in r.moves { let _ = Metal.copy_in(to + v.1, b[v.0..v.0 + v.2], v.2) }
         }
         let floats = need(Metal.copied(device, Metal.sel(c"newBufferWithBytes:length:options:"), r.floats, r.floats.len() * 4, 0))?
-        Card {
+        MetalCard {
             device,
             queue,
             steps: Vec.new(),
@@ -508,7 +547,7 @@ fn said(e: u64) -> str needs { Metal } {
 }
 
 fn steps(device: u64) -> Vec<u64> needs { Metal, std.tasks.Tasks } fails { ears.tensors.Wrong } {
-    let text = written(ears.kernels.TEXT)?
+    let text = written(ears_metal.kernels.TEXT)?
     let why = Out { at: 0 }
     let library = Metal.made(device, Metal.sel(c"newLibraryWithSource:options:error:"), text, 0, mut why)
     if library == 0 { fail wrong("the graphics card does not understand its kernels: ${said(why.at)}") }
@@ -533,7 +572,7 @@ fn step_of(device: u64, library: u64, name: str) -> u64 needs { Metal } {
     out
 }
 
-fn Card.free(mut m: Card) needs { Metal } {
+fn MetalCard.free(mut m: MetalCard) needs { Metal } {
     let release = Metal.sel(c"release")
     for s in m.steps { Metal.tell(s, release) }
     for o in [m.file, m.floats, m.queue, m.device] { Metal.tell(o, release) }
@@ -671,16 +710,16 @@ fn laid(sizes: [u64]) -> (Vec<u64>, u64) {
     (starts, all)
 }
 
-fn Card.run(m: Card, x: [f32], t: u64) -> Option<Vec<f32>> needs { Metal } {
+fn MetalCard.run(m: MetalCard, x: [f32], t: u64) -> Option<Vec<f32>> needs { Metal } {
     match m.part { .Fast(f) => m.run_fast(f, x, t), .Whisper(f) => m.run_whisper(f, x, t) }
 }
 
 /// `n` floats the card can write, or `x` for it to read; 0 when it has no room.
-fn Card.room(m: Card, n: u64) -> u64 needs { Metal } { Metal.room(m.device, Metal.sel(c"newBufferWithLength:options:"), n * 4, 0) }
-fn Card.shown(m: Card, x: [f32]) -> u64 needs { Metal } { Metal.copied(m.device, Metal.sel(c"newBufferWithBytes:length:options:"), x, x.len() * 4, 0) }
+fn MetalCard.room(m: MetalCard, n: u64) -> u64 needs { Metal } { Metal.room(m.device, Metal.sel(c"newBufferWithLength:options:"), n * 4, 0) }
+fn MetalCard.shown(m: MetalCard, x: [f32]) -> u64 needs { Metal } { Metal.copied(m.device, Metal.sel(c"newBufferWithBytes:length:options:"), x, x.len() * 4, 0) }
 
 /// The way there for the steps told in `commands`.
-fn Card.way(m: Card, commands: u64) -> Option<Way> needs { Metal } {
+fn MetalCard.way(m: MetalCard, commands: u64) -> Option<Way> needs { Metal } {
     if commands == 0 { return .None }
     let to = Metal.ask1(commands, Metal.sel(c"computeCommandEncoderWithDispatchType:"), 1)
     if to == 0 { return .None }
@@ -701,7 +740,7 @@ fn Way.done(w: Way, commands: u64, room: u64, n: u64) -> Option<Vec<f32>> needs 
 }
 
 /// Room for `t` rows on their way through Whisper's encoder.
-fn Card.table(m: Card, f: Whisper, t: u64) -> Option<(u64, Desk)> needs { Metal } {
+fn MetalCard.table(m: MetalCard, f: Whisper, t: u64) -> Option<(u64, Desk)> needs { Metal } {
     let d = m.d
     let (starts, all) = laid([t * d, t * d, std.num.max(2 * t * 3 * f.bins, t * std.num.max(m.wide, 3 * d)), t * d, t * d, t * d, m.heads * (std.num.min(t, ROWS) * t + 1) / 2])
     let room = m.room(all)
@@ -711,7 +750,7 @@ fn Card.table(m: Card, f: Whisper, t: u64) -> Option<(u64, Desk)> needs { Metal 
 }
 
 /// `n` frames of bands, an even number of them: one row for two, left in `o.x`.
-fn Way.whisper(w: Way, m: Card, f: Whisper, o: Desk, sound: u64, n: u64) needs { Metal } {
+fn Way.whisper(w: Way, m: MetalCard, f: Whisper, o: Desk, sound: u64, n: u64) needs { Metal } {
     let d = m.d
     let t = n / 2
     // two convolutions over three frames; the first fills the room of q and k
@@ -727,7 +766,7 @@ fn Way.whisper(w: Way, m: Card, f: Whisper, o: Desk, sound: u64, n: u64) needs {
     w.norm(f.last, o.x, o.x, t, d)
 }
 
-fn Card.run_whisper(m: Card, f: Whisper, x: [f32], n: u64) -> Option<Vec<f32>> needs { Metal } {
+fn MetalCard.run_whisper(m: MetalCard, f: Whisper, x: [f32], n: u64) -> Option<Vec<f32>> needs { Metal } {
     let pool = Metal.enter()
     defer Metal.leave(pool)
     let release = Metal.sel(c"release")
@@ -798,16 +837,16 @@ fn Way.write(w: Way, p: Pen, o: Desk, own: Kept, heard: Kept, who: At, r: u64, d
 }
 
 /// A voice being written: which sound and its rows, how many pieces it was told or chose, the last, and those it will be told.
-struct Hand { sound: u64, rows: u64, at: u64, piece: u32, told: Vec<u32>, wrote: Wrote, busy: bool }
+struct Hand { sound: u64, rows: u64, at: u64, piece: u32, told: Vec<u32>, wrote: ears.card.Wrote, busy: bool }
 
 /// Every sound is heard once there is room for it among the voices written at a time, so that each piece reads the
 /// weights once for all of them; a voice that ends leaves its place to the next sound at once.
-fn Card.write(m: Card, f: Whisper, p: Pen, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: Ask) -> Option<Vec<Wrote>> needs { Metal, std.tasks.Tasks } {
+fn MetalCard.write(m: MetalCard, f: Whisper, p: Pen, ear: ears.whisper.Whisper, x: [f32], mut line: ears.line.Line, vad: [ears.vad.Vad], ask: ears.card.Ask) -> Option<Vec<ears.card.Wrote>> needs { Metal, std.tasks.Tasks } {
     let d = m.d
     let n = p.layers.len()
     let (longest, about) = line.sizes()
-    let long = ask.frames(longest) / 2
-    let out: Vec<Wrote> = []
+    let long = ask_frames(ask, longest) / 2
+    let out: Vec<ears.card.Wrote> = []
     if long == 0 { return .Some(out) }
     let voice = n * sound_layer(long, d, p.heads)
     let voices = std.num.max(std.num.min(std.num.min(VOICES, about), LOOKED / voice), 1)
@@ -831,7 +870,7 @@ fn Card.write(m: Card, f: Whisper, p: Pen, ear: ears.whisper.Whisper, x: [f32], 
     defer Metal.tell(own.b, release)
     let paper = Metal.number(desk, Metal.sel(c"contents")) + who.at
     let hands: Vec<Hand> = []
-    for _ in 0..voices { hands.push(Hand { sound: 0, rows: 0, at: 0, piece: 0, told: Vec.new(), wrote: Wrote { tongue: 0, said: Vec.new(), again: false }, busy: false }) }
+    for _ in 0..voices { hands.push(Hand { sound: 0, rows: 0, at: 0, piece: 0, told: Vec.new(), wrote: ears.card.Wrote { tongue: 0, said: Vec.new(), again: false }, busy: false }) }
     let next: u64 = 0
     loop {
         // what is told in one turn is let go at its end
@@ -840,15 +879,15 @@ fn Card.write(m: Card, f: Whisper, p: Pen, ear: ears.whisper.Whisper, x: [f32], 
         for h in 0..voices {
             while !hands[h].busy && (next < line.parts.len() || line.more(vad, x)) {
                 let (from, to) = line.parts[next]
-                let many = ask.frames(to - from)
+                let many = ask_frames(ask, to - from)
                 next += 1
-                out.push(Wrote { tongue: 0, said: Vec.new(), again: false })
+                out.push(ears.card.Wrote { tongue: 0, said: Vec.new(), again: false })
                 if many < 2 { continue }
                 let told: Vec<u32> = []
                 if ask.tongue is .Some(k) { told.push(u(k)) } else if ask.tongues { told.push(TONGUE) }
                 for k in ask.task { told.push(u(k)) }
                 told.push(FIRST)
-                hands[h] = Hand { sound: next - 1, rows: many / 2, at: 0, piece: u(ask.start), told, wrote: Wrote { tongue: ask.tongue ?? 0, said: Vec.new(), again: false }, busy: true }
+                hands[h] = Hand { sound: next - 1, rows: many / 2, at: 0, piece: u(ask.start), told, wrote: ears.card.Wrote { tongue: ask.tongue ?? 0, said: Vec.new(), again: false }, busy: true }
                 // the card hears the last sound while the bands of this one are worked out
                 let sound = m.shown(ear.listen(x[from..to], many))
                 if sound == 0 { return .None }
@@ -922,7 +961,7 @@ fn Card.write(m: Card, f: Whisper, p: Pen, ear: ears.whisper.Whisper, x: [f32], 
     .Some(out)
 }
 
-fn Card.run_fast(m: Card, f: Fast, x: [f32], t: u64) -> Option<Vec<f32>> needs { Metal } {
+fn MetalCard.run_fast(m: MetalCard, f: Fast, x: [f32], t: u64) -> Option<Vec<f32>> needs { Metal } {
     let pool = Metal.enter()
     defer Metal.leave(pool)
     let d = m.d
@@ -943,7 +982,7 @@ fn Card.run_fast(m: Card, f: Fast, x: [f32], t: u64) -> Option<Vec<f32>> needs {
     let room = m.room(all)
     if room == 0 { return .None }
     defer Metal.tell(room, release)
-    let wave = m.shown(waves(r, d))
+    let wave = m.shown(ears.card.waves(r, d))
     if wave == 0 { return .None }
     defer Metal.tell(wave, release)
     let o = Desk { x: At { b: room, at: starts[0] }, y: At { b: room, at: starts[1] }, z: At { b: room, at: starts[2] }, q: At { b: room, at: starts[3] }, k: At { b: room, at: starts[4] }, v: At { b: room, at: starts[5] }, far: At { b: wave, at: 0 }, p: At { b: room, at: starts[7] }, near: At { b: room, at: starts[8] }, apart: At { b: room, at: starts[9] }, share: At { b: room, at: starts[10] } }
@@ -966,31 +1005,3 @@ fn Card.run_fast(m: Card, f: Fast, x: [f32], t: u64) -> Option<Vec<f32>> needs {
     w.done(commands, room, r * d)
 }
 
-/// The waves that stand for how far apart two frames are, from t - 1 to 1 - t.
-pub fn waves(t: u64, d: u64) -> Vec<f32> {
-    let far = Vec.filled<f32>((2 * t - 1) * d, 0.0)
-    let turn_s: Vec<f64> = []
-    let turn_c: Vec<f64> = []
-    for j in 0..d / 2 {
-        let step = (-(2 * j).to_f64() * (10000.0f64).ln() / d.to_f64()).exp()
-        turn_s.push(step.sin())
-        turn_c.push(step.cos())
-    }
-    // each frame further is one more turn of the last; frames on the other side are the same waves, the sines upside down
-    let s = Vec.filled<f64>(d / 2, 0.0)
-    let c = Vec.filled<f64>(d / 2, 1.0)
-    for at in 0..t {
-        let here = (t - 1 - at) * d
-        let there = (t - 1 + at) * d
-        for j in 0..d / 2 {
-            far[there + 2 * j] = (-s[j]).to_f32()
-            far[there + 2 * j + 1] = c[j].to_f32()
-            far[here + 2 * j] = s[j].to_f32()
-            far[here + 2 * j + 1] = c[j].to_f32()
-            let next = s[j] * turn_c[j] + c[j] * turn_s[j]
-            c[j] = c[j] * turn_c[j] - s[j] * turn_s[j]
-            s[j] = next
-        }
-    }
-    far
-}
