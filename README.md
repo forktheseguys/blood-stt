@@ -149,12 +149,12 @@ The same Mac, this time in normal use and not at rest, on 27 December: median of
 | Model | Numbers of | 11.8 s of voice | 58.8 s of voice | 8 minutes |
 | --- | --- | --: | --: | --: |
 | Cohere Transcribe 2 Nano | 4&nbsp;bits | **177** / 341&nbsp;ms | **573** / 969&nbsp;ms | **2.6** / 7.6&nbsp;s |
-| Parakeet v3 | 4&nbsp;bits | **111** / 492&nbsp;ms | **535** / 2,003&nbsp;ms | **4.3** / 11.4&nbsp;s |
+| Parakeet v3 | 4&nbsp;bits | **120** / 492&nbsp;ms | **490** / 2,780&nbsp;ms | **3.9** / 11.4&nbsp;s |
 | Canary 1B v2 | 4&nbsp;bits | **375** / 735&nbsp;ms | **1,195** / 2,033&nbsp;ms | **5.9** / 16.2&nbsp;s |
 | Whisper base | `ggml-base-q5_1.bin` | **102** / 175&nbsp;ms | **304** / 511&nbsp;ms | **1.0** / 3.6&nbsp;s |
 | Whisper large-v3-turbo | 4&nbsp;bits | **535** / 2,093&nbsp;ms | **3,408** / 6,089&nbsp;ms | **19.9**&nbsp;s |
 
-The same Mac mini M4 in normal use, on 1 January 2027: median of three, of two on the card for the 8 minutes and one run on the processor, where the last model was not tried. The text is nearly the same on both, not to the letter: the 8 minutes, in English, have 2.2 to 2.6&nbsp;% of words wrong with the first three on either side, and 6.1&nbsp;% on the card against 5.2 on the processor with Whisper base. TinyASR stays on the processor: during a dictation it has little left to do when the key goes up, less than the 35&nbsp;ms that the card took to hear a quarter of a second with Parakeet.
+The same Mac mini M4 in normal use, on 1 January 2027: median of three, of two on the card for the 8 minutes and one run on the processor, where the last model was not tried. Parakeet was measured again twelve hours later, after a correction. The text is nearly the same on both, not to the letter: the 8 minutes, in English, have 2.2 to 2.6&nbsp;% of words wrong with the first three on either side, and 6.1&nbsp;% on the card against 5.2 on the processor with Whisper base. TinyASR stays on the processor: during a dictation it has little left to do when the key goes up, less than the 35&nbsp;ms that the card took to hear a quarter of a second with Parakeet.
 
 **Whisper large-v3-turbo on the graphics card.** On 27 December only its encoder was there: 4,421&nbsp;ms for the long voice, where transcribe.cpp took 4,181. All of it is there now, and it was timed again on 30 December, with another recording and a file in 8 bits: 0.64&nbsp;s for 12 seconds of voice, 2.04&nbsp;s for a minute, 13.5&nbsp;s for eight minutes. transcribe.cpp was not measured again next to it, so these say nothing of which is ahead today.
 
