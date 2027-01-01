@@ -7,8 +7,8 @@ const FFT: u64 = 400
 /// Frames of sound in 30 s, and the silence it is given after a shorter voice.
 pub const FULL: u64 = 3000
 const REST: u64 = 100
-/// The most pieces it writes for one hearing.
-const MOST: u64 = 224
+/// The most pieces it writes for one hearing (within Whisper's 448 target positions, leaving room for prompt and batching).
+const MOST: u64 = 440
 
 pub struct Whisper {
     bands: Vec<ears.fast.Band>,
@@ -27,6 +27,8 @@ pub struct Whisper {
     d: u64,
     heads: u64,
     names: Vec<str>,
+    /// Unicode characters (UTF-8 non-continuation bytes) begun by each piece.
+    widths: Vec<u8>,
     never: Vec<u64>,
     not_first: Vec<u64>,
     start: u64,
@@ -134,7 +136,10 @@ pub fn Whisper.hear_all(m: Whisper, x: [f32], mut line: ears.line.Line, vad: [ea
     let out: Vec<Said> = []
     let tongue: Option<u64> = .None
     for i in 0..m.tongues { if m.names[m.speaks + i] == "<|$language|>" { tongue = .Some(m.speaks + i) } }
-    let ask = ears.card.Ask { start: m.start, tongues: m.tongues > 0, tongue, task: m.task.clone(), end: m.end, most: MOST, once: false, rest: REST, favour: Vec.new() }
+    let prompt = 1 + (if m.tongues > 0 { 1 } else { 0 }) + m.task.len()
+    let positions = m.after.len() / m.d
+    let most = if positions > prompt + 4 { std.num.min(MOST, positions - prompt - 4) } else { 0 }
+    let ask = ears.card.Ask { start: m.start, tongues: m.tongues > 0, tongue, task: m.task.clone(), end: m.end, most, once: false, rest: REST, favour: Vec.new() }
     let .Some(wrote) = ears.card.Cards.write(m.card[0], m, x, mut line, vad, ask) else { return out }
     let left: Vec<u64> = []
     for i in 0..wrote.len() {
@@ -189,7 +194,7 @@ fn Whisper.write(m: Whisper, x: [f32], language: str, rest: u64) -> (Said, bool)
         let id = ears.fast.best_of(z)
         if id == m.end { break }
         said.push(id)
-        if rest < FULL && ears.writer.again(said) { return (Said { text: "", language: "" }, true) }
+        if rest < FULL && (ears.writer.again_measured(said, m.widths) || ears.writer.looping(said)) { return (Said { text: "", language: "" }, true) }
         at += 1
         y = m.step(id, at, mut desk)
     }
@@ -197,14 +202,30 @@ fn Whisper.write(m: Whisper, x: [f32], language: str, rest: u64) -> (Said, bool)
     (Said { text: m.spell(ears.writer.unlooped(said)), language: name }, false)
 }
 
+/// The byte a Whisper piece letter stands for.
+pub fn piece_byte(v: u32) -> u8 {
+    // the bytes that are no letter by themselves come after U+0100, in their order
+    (if v < 256 { v } else if v < 256 + 33 { v - 256 } else if v < 256 + 67 { v - 256 - 33 + 127 } else { 173 }).to_u8()
+}
+
+/// How many Unicode characters (UTF-8 non-continuation bytes) each Whisper piece begins.
+pub fn piece_chars(names: [str]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(names.len())
+    for name in names {
+        let n: u64 = 0
+        for v in ears.text.scalars(name) {
+            let b = piece_byte(v)
+            if (b & 0xC0) != 0x80 { n += 1 }
+        }
+        out.push(std.num.min(n, 255).to_u8())
+    }
+    out
+}
+
 /// The text of these pieces, whose letters stand for bytes.
 fn Whisper.spell(m: Whisper, said: [u64]) -> str {
     let out: Vec<u8> = []
-    for id in said { for v in ears.text.scalars(m.names[id]) {
-        // the bytes that are no letter by themselves come after U+0100, in their order
-        let byte = if v < 256 { v } else if v < 256 + 33 { v - 256 } else if v < 256 + 67 { v - 256 - 33 + 127 } else { 173 }
-        out.push(byte.to_u8())
-    } }
+    for id in said { for v in ears.text.scalars(m.names[id]) { out.push(piece_byte(v)) } }
     std.text.show(std.text.from_utf8_lossy(out).trim())
 }
 
@@ -278,6 +299,7 @@ pub fn Whisper.load(g: ears.gguf.Gguf, b: [u8]) -> Whisper needs { ears.card.Car
         d,
         heads: g.setting("stt.whisper.encoder.n_heads", 1, 64)?,
         names: g.pieces.clone(),
+        widths: piece_chars(g.pieces),
         never,
         not_first,
         start,
