@@ -13,6 +13,8 @@ const LEAD: u64 = 12
 /// Silence put before every piece (half a second). Without it, a voice that starts at once loses its
 /// first word, and the model may slip from one language into another.
 const HUSH: u64 = 12
+/// A voice of 4 s in which nothing was understood is heard once more, in two halves.
+const HALVED: u64 = 100
 /// When the voice detector says that a voice starts, and that it ends.
 const HIGH: f32 = 0.5
 const LOW: f32 = 0.35
@@ -97,6 +99,18 @@ pub fn Large.away(m: Large) -> str {
     ""
 }
 
+/// Does it write several sounds at a time, on the graphics card?
+fn Large.together(m: Large) -> bool {
+    if m.kind is .Whisper(w) { return w.together() }
+    if m.kind is .Canary(c) { return c.together() }
+    if m.kind is .Cohere(c) { return c.together() }
+    false
+}
+
+/// How many of `n` pieces one worker takes: one, or all of them when the graphics card writes. It does one after the
+/// other, and those that wait for it must not hold up the ones that work out its sounds.
+fn Large.share(m: Large, n: u64) -> u64 { if m.together() { std.num.max(n, 1) } else { 1 } }
+
 /// Whether it writes words where there is only a noise.
 fn Large.makes_up(m: Large) -> bool { !(m.kind is .Fast(_)) }
 
@@ -136,7 +150,7 @@ pub fn Large.heard(m: Large, x: [f32]) -> Heard needs { ears.card.Cards, std.tas
 
 /// The same, with opt-in hotword / phrase logit biasing.
 pub fn Large.heard_biased(m: Large, x: [f32], hotwords: [str]) -> Heard needs { ears.card.Cards, std.tasks.Tasks } {
-    let ws = if m.kind is .Whisper(w) && w.together() && x.len() / FRAME > ONCE { m.all_written(x) } else { m.said_biased(x, ears.whole.voiced(m.vad[0], HIGH, LOW, x, m.makes_up()), hotwords) }
+    let ws = if m.together() && x.len() / FRAME > ONCE { m.all_written(x, hotwords) } else { m.said_biased(x, ears.whole.voiced(m.vad[0], HIGH, LOW, x, m.makes_up()), hotwords) }
     Heard { words: text(ws), language: tongue(ws) }
 }
 
@@ -154,7 +168,7 @@ fn tongue(words: [ears.text.Word]) -> str {
 
 /// What is said in each of the pieces of `x`, from one frame of 40 ms to another, each heard by itself.
 pub fn Large.each(m: Large, x: [f32], pieces: [(u64, u64)]) -> Vec<str> needs { ears.card.Cards, std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(pieces, 1) { p => m.words(x[p.0 * FRAME..std.num.min(p.1 * FRAME, x.len())]) }
+    std.tasks.par_map_dynamic(pieces, m.share(pieces.len())) { p => m.words(x[p.0 * FRAME..std.num.min(p.1 * FRAME, x.len())]) }
 }
 
 fn text(words: [ears.text.Word]) -> str {
@@ -186,7 +200,16 @@ fn Large.said_biased(m: Large, x: [f32], speech: [bool], hotwords: [str]) -> Vec
         for ws in heard { for w in ws { first.push(w.clone()) } }
     }
     let holes = ears.whole.skipped(first, speech)
-    let found = std.tasks.par_map_dynamic(holes, 1) { h => m.piece_biased(x, h.1, h.2, last, hotwords) }
+    let found = std.tasks.par_map_dynamic(holes, m.share(holes.len())) { h =>
+        let ws = m.piece_biased(x, h.1, h.2, last, hotwords)
+        // Parakeet may find no word at all in a clear voice, and find them all once it starts elsewhere
+        if ws.len() == 0 && !m.makes_up() && h.2 - h.1 >= HALVED {
+            let half = ears.whole.middle(speech, h.1, h.2)
+            ws = m.piece_biased(x, h.1, half, last, hotwords)
+            for w in m.piece_biased(x, half, h.2, last, hotwords) { ws.push(w.clone()) }
+        }
+        ws
+    }
     ears.whole.filled(first, holes, found)
 }
 
@@ -211,10 +234,13 @@ fn timed_biased(m: ears.fast.Fast, beam: u64, lm: [ears.tlm.Tlm], spm: [ears.tlm
 }
 
 /// The words of a long `x`, by a model that writes many pieces at a time.
-fn Large.all_written(m: Large, x: [f32]) -> Vec<ears.text.Word> needs { ears.card.Cards, std.tasks.Tasks } {
+fn Large.all_written(m: Large, x: [f32], hotwords: [str]) -> Vec<ears.text.Word> needs { ears.card.Cards, std.tasks.Tasks } {
     let out: Vec<ears.text.Word> = []
     let line = ears.line.Line.new(x, ears.line.Look { high: HIGH, low: LOW, lead: LEAD })
-    let said = if m.kind is .Whisper(w) { w.hear_all(x, mut line, m.vad, m.language) } else { return out }
+    let said: Vec<ears.whisper.Said> = []
+    if m.kind is .Whisper(w) { said = w.hear_all(x, mut line, m.vad, m.language) }
+    if m.kind is .Canary(c) { for t in c.hear_all(x, mut line, m.vad, m.language) { said.push(ears.whisper.Said { text: t.clone(), language: "" }) } }
+    if m.kind is .Cohere(c) { for t in c.hear_all(x, mut line, m.vad, m.language, hotwords) { said.push(ears.whisper.Said { text: t.clone(), language: "" }) } }
     for i in 0..said.len() {
         if said[i].text == "" { continue }
         let (a, b) = line.cuts[i]

@@ -15,6 +15,8 @@ clang++$v -std=c++17 -O3 -march=x86-64-v3 -I"$tmp" -Itools/fakecard -c tools/fak
 mkdir "$tmp/src"
 cp -r workspace.blood pkg cli "$tmp/src"
 sed -i 's/"objc_\([a-zA-Z]*\)"/"card_\1"/g; s/"sel_registerName"/"card_name"/g' "$tmp/src/pkg/ears_metal/package.blood" "$tmp/src/pkg/ears_metal/ears_metal/mac.blood"
+# and the command thinks it is on a Mac
+sed -i "s/^        \.MacOs => /        .Linux => /" "$tmp/src/cli/ears/main.blood"
 cd "$tmp/src"
 blood build "${2:-bench.mac.main}" --emit ir -o "$tmp/ll"
 cd "$tmp"

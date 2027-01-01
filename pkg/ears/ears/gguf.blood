@@ -176,6 +176,12 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
 
 pub fn Gguf.has(g: Gguf, k: str) -> bool { g.t.contains(k) }
 
+/// Has it weights of this kind?
+pub fn Gguf.has_kind(g: Gguf, kind: u64) -> bool {
+    for (_, t) in g.t.entries() { if t.kind == kind { return true } }
+    false
+}
+
 /// A number of the settings (true is 1), or `other` without it.
 pub fn Gguf.number(g: Gguf, k: str, other: f64) -> f64 { g.num.get(k) ?? other }
 

@@ -16,11 +16,16 @@ namespace metal { thread_local Left left_by[8]; thread_local unsigned char turn_
 typedef void (*Run)(ARGS);
 struct Known { const char* name; Run run; uint threads; bool meets; };
 #define K(n, t, m) { #n, n, t, m }
-static const Known known[] = { K(product_bytes, 32, true), K(product_fours, 32, true), K(product_sixes, 32, true), K(product_halves, 32, true), K(product_floats, 32, true),
-    K(norm, 32, true), K(share, 32, true), K(silu, 256, false), K(add, 256, false), K(gate, 256, false), K(along, 256, false), K(first, 256, false), K(second, 256, false), K(turned, 256, false),
-    K(spread, 256, false), K(heed, 32, true),
-    K(few_bytes, 32, true), K(few_fours, 32, true), K(few_sixes, 32, true), K(few_halves, 32, true), K(piece_bytes, 256, false), K(piece_fours, 256, false), K(piece_sixes, 256, false), K(piece_halves, 256, false),
-    K(lay, 256, false), K(look_back, 256, true), K(look_sound, 256, true), K(squeeze, 32, true), K(pick, 256, true), K(product_whole, 32, true), K(taken, 32, true) };
+// The steps for each kind of weights, which ears_metal writes only for the kinds of the file.
+#define KIND(n, W) kernel void product_##n(ARGS) { product<W, half, false>(p, a, b, c, s, g, i); } kernel void few_##n(ARGS) { few<W>(p, a, b, c, s, g, i); } kernel void piece_##n(ARGS) { piece<W>(p, a, b, c, s, g, i); }
+KIND(bytes, Bytes) KIND(fours, Fours) KIND(fives, Fives) KIND(sixes, Sixes) KIND(halves, Halves) KIND(old_fours, OldFours) KIND(tilted_fours, TiltedFours) KIND(old_fives, OldFives) KIND(tilted_fives, TiltedFives)
+kernel void few_whole(ARGS) { few<Whole>(p, a, b, c, s, g, i); }
+kernel void piece_whole(ARGS) { piece<Whole>(p, a, b, c, s, g, i); }
+#define KS(n) K(product_##n, 32, true), K(few_##n, 32, true), K(piece_##n, 256, false)
+static const Known known[] = { K(product_floats, 32, true), K(norm, 32, true), K(sized, 32, true), K(turn, 32, true), K(share, 32, true), K(silu, 256, false), K(swish, 256, false), K(add, 256, false), K(gate, 256, false),
+    K(along, 256, false), K(first, 256, false), K(second, 256, false), K(turned, 256, false), K(spread, 256, false), K(heed, 32, true), KS(bytes), KS(fours), KS(fives), KS(sixes), KS(halves), KS(whole), KS(old_fours),
+    KS(tilted_fours), KS(old_fives), KS(tilted_fives), K(lay, 256, false), K(look_back, 256, true), K(look_sound, 256, true), K(look_back_wide, 256, true), K(look_sound_wide, 256, true), K(squeeze, 32, true),
+    K(pick, 256, true), K(taken, 32, true) };
 
 // The threads of one group take turns, each until it has to wait for the others.
 extern "C" void turn_to(void** from, void* to);
@@ -36,7 +41,7 @@ turn_to:
 struct Group { const Known* k; const Job* p; const uchar* a; const float* b; float* c; const float* s; uint3 g; };
 static const size_t STACK = 32768;
 static thread_local struct {
-    char* stacks = nullptr; void* sp[256]; void* home; bool over[256]; uint n, left; Group w; float l[2048]; float met[2][256]; uint times[256];
+    char* stacks = nullptr; void* sp[256]; void* home; bool over[256]; uint n, left; Group w; float l[3072]; float met[2][256]; uint times[256];
 } now;
 static void next() {
     const uint from = lane_now;
@@ -118,10 +123,10 @@ uint64_t card_msgSend(Thing* o, const char* s, uint64_t a, uint64_t b, uint64_t 
     if (is("setComputePipelineState:")) { told.k = ((Thing*)a)->k; return 0; }
     if (is("setBytes:length:atIndex:")) { if (b != sizeof(Job) || c) refuse("wrong", s); memcpy(&told.p, (void*)a, b); return 0; }
     if (is("setBuffer:offset:atIndex:")) { if (c < 1 || c > 4) refuse("wrong", s); told.b[c] = { (Thing*)a, b }; return 0; }
-    if (is("setThreadgroupMemoryLength:atIndex:")) { if (a != 8192 || b) refuse("wrong", s); return 0; }
+    if (is("setThreadgroupMemoryLength:atIndex:")) { if (a != 12288 || b) refuse("wrong", s); return 0; }
     if (is("dispatchThreadgroups:threadsPerThreadgroup:")) { run((uint64_t*)a, (uint64_t*)b); return 0; }
     if (is("memoryBarrierWithScope:") || is("endEncoding") || is("commit") || is("waitUntilCompleted")) return 0;
-    if (is("status")) return 4;
+    if (is("status")) return getenv("CARD_FAILS") ? 5 : 4; // to see what follows when it does
     if (is("contents")) return (uint64_t)o->at;
     if (is("release")) { if (o->kind == 7 && o->own) free(o->at); delete o; return 0; }
     refuse("does not know", s);

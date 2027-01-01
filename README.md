@@ -119,7 +119,7 @@ Times are for the text once the model is loaded. Most of the gap on short voices
 <details>
 <summary><strong>On a Mac</strong></summary>
 
-A Mac with an Apple processor can run Whisper whole, and the encoders of Parakeet and Canary, on its graphics card, through Metal. Canary's is the same as Parakeet's, and has not been timed there. TinyASR and Cohere Transcribe stay on the processor. This is for apps that take the engine in: `bench/mac.blood` shows how to ask for the card. The `blood-stt` command itself stays on the processor for now.
+A Mac with an Apple processor runs Whisper, Canary and Cohere Transcribe whole, and the encoder of Parakeet, on its graphics card, through Metal. The `blood-stt` command does it by itself; `card=no` keeps it on the processor. An app that takes the engine in asks for the card as `cli/bench/mac.blood` does. TinyASR stays on the processor.
 
 Parakeet v3 in 8 bits on a Mac mini M4, from the start of the program to the text, median of nine:
 
@@ -143,6 +143,18 @@ Level with Hex on a short voice, where Hex is a hair ahead, and a fifth less tim
 |  | transcribe.cpp | processor | 6,019&nbsp;ms | 18,750&nbsp;ms |
 
 The same Mac, this time in normal use and not at rest, on 27 December: median of five, from the start of the program to the text, each pair with the same file. Whisper was measured apart, a few hours later.
+
+**Graphics card or processor?** The card was ahead with each of these models, on each voice. Here they are once open, card then processor (four threads):
+
+| Model | Numbers of | 11.8 s of voice | 58.8 s of voice | 8 minutes |
+| --- | --- | --: | --: | --: |
+| Cohere Transcribe 2 Nano | 4&nbsp;bits | **177** / 341&nbsp;ms | **573** / 969&nbsp;ms | **2.6** / 7.6&nbsp;s |
+| Parakeet v3 | 4&nbsp;bits | **120** / 492&nbsp;ms | **490** / 2,780&nbsp;ms | **3.9** / 11.4&nbsp;s |
+| Canary 1B v2 | 4&nbsp;bits | **375** / 735&nbsp;ms | **1,195** / 2,033&nbsp;ms | **5.9** / 16.2&nbsp;s |
+| Whisper base | `ggml-base-q5_1.bin` | **102** / 175&nbsp;ms | **304** / 511&nbsp;ms | **1.0** / 3.6&nbsp;s |
+| Whisper large-v3-turbo | 4&nbsp;bits | **535** / 2,093&nbsp;ms | **3,408** / 6,089&nbsp;ms | **19.9**&nbsp;s |
+
+The same Mac mini M4 in normal use, on 1 January 2027: median of three, of two on the card for the 8 minutes and one run on the processor, where the last model was not tried. Parakeet was measured again twelve hours later, after a correction. The text is nearly the same on both, not to the letter: the 8 minutes, in English, have 2.2 to 2.6&nbsp;% of words wrong with the first three on either side, and 6.1&nbsp;% on the card against 5.2 on the processor with Whisper base. TinyASR stays on the processor: during a dictation it has little left to do when the key goes up, less than the 35&nbsp;ms that the card took to hear a quarter of a second with Parakeet.
 
 **Whisper large-v3-turbo on the graphics card.** On 27 December only its encoder was there: 4,421&nbsp;ms for the long voice, where transcribe.cpp took 4,181. All of it is there now, and it was timed again on 30 December, with another recording and a file in 8 bits: 0.64&nbsp;s for 12 seconds of voice, 2.04&nbsp;s for a minute, 13.5&nbsp;s for eight minutes. transcribe.cpp was not measured again next to it, so these say nothing of which is ahead today.
 
@@ -172,7 +184,7 @@ On the graphics card of a Mac, a recording is cut where nobody speaks, and 24 pi
 | Words wrong, of 6,825 | 3.14&nbsp;% |
 | Memory at most | 325&nbsp;MB |
 
-The file is `ggml-base.en.bin`, and the day 30 December 2026. Each recording had a program of its own, from its start to its text; median of three. The voices are five readers of [LibriSpeech](https://www.openslr.org/12), in English. The very first start after a program is put on a Mac takes longer, 2.1&nbsp;s here. This is for apps that take the engine in, as `bench/mac.blood` does: the `blood-stt` command stays on the processor.
+The file is `ggml-base.en.bin`, and the day 30 December 2026. Each recording had a program of its own, from its start to its text; median of three. The voices are five readers of [LibriSpeech](https://www.openslr.org/12), in English. The very first start after a program is put on a Mac takes longer, 2.1&nbsp;s here.
 
 <a id="between-them"></a>
 

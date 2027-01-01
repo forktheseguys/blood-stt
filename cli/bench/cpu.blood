@@ -1,0 +1,6 @@
+//! `bench.card` with everything on the processor, to compare.
+namespace bench.cpu
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ears.tensors.Wrong } {
+    provide { std.tasks.PoolTasks, ears.par.Few(4), ears.card.Cards.No } { bench.card.run(std.os.args())? }
+}

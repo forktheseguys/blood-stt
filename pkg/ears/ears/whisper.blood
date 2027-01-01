@@ -116,7 +116,8 @@ pub fn Whisper.hear(m: Whisper, x: [f32], language: str) -> Said needs { ears.ca
     if m.card.len() > 0 {
         let line = ears.line.Line.of([(0u64, x.len())])
         let all = m.hear_all(x, mut line, [], language)
-        return std.mem.take(mut all[0])
+        // none when the card gave up
+        return if all.len() > 0 { std.mem.take(mut all[0]) } else { Said { text: "", language: "" } }
     }
     let (said, again) = m.write(x, language, REST)
     if !again { return said }
@@ -133,7 +134,7 @@ pub fn Whisper.hear_all(m: Whisper, x: [f32], mut line: ears.line.Line, vad: [ea
     let out: Vec<Said> = []
     let tongue: Option<u64> = .None
     for i in 0..m.tongues { if m.names[m.speaks + i] == "<|$language|>" { tongue = .Some(m.speaks + i) } }
-    let ask = ears.card.Ask { start: m.start, tongues: m.tongues > 0, tongue, task: m.task.clone(), end: m.end, most: MOST, once: false, rest: REST }
+    let ask = ears.card.Ask { start: m.start, tongues: m.tongues > 0, tongue, task: m.task.clone(), end: m.end, most: MOST, once: false, rest: REST, favour: Vec.new() }
     let .Some(wrote) = ears.card.Cards.write(m.card[0], m, x, mut line, vad, ask) else { return out }
     let left: Vec<u64> = []
     for i in 0..wrote.len() {
