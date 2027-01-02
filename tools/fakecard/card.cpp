@@ -25,7 +25,7 @@ kernel void piece_whole(ARGS) { piece<Whole>(p, a, b, c, s, g, i); }
 static const Known known[] = { K(product_floats, 32, true), K(norm, 32, true), K(sized, 32, true), K(turn, 32, true), K(share, 32, true), K(apart, 32, true), K(swish, 256, false), K(add, 256, false), K(gate, 256, false),
     K(along, 256, false), K(first, 256, false), K(second, 256, false), K(turned, 256, false), K(spread, 256, false), K(heed, 32, true), KS(bytes), KS(fours), KS(fives), KS(sixes), KS(halves), KS(whole), KS(old_fours),
     KS(tilted_fours), KS(old_fives), KS(tilted_fives), K(lay, 256, false), K(look_back, 256, true), K(look_sound, 256, true), K(look_back_wide, 256, true), K(look_sound_wide, 256, true), K(squeeze, 32, true),
-    K(pick, 256, true), K(taken, 32, true) };
+    K(pick, 256, true), K(carry, 32, false), K(taken, 32, true) };
 
 // The threads of one group take turns, each until it has to wait for the others.
 extern "C" void turn_to(void** from, void* to);
@@ -84,7 +84,7 @@ static void group(const Group& w) {
     turn_to(&now.home, now.sp[0]);
 }
 
-struct Thing { int kind; const Known* k; std::string text; char* at; size_t n; bool own; };
+struct Thing { int kind; const Known* k; std::string text; char* at; size_t n; bool own; int held = 0; };
 struct Slot { Thing* b; size_t at; };
 static thread_local struct { const Known* k; Job p; Slot b[5]; size_t room; } told;
 static void refuse(const char* why, const char* what) { fprintf(stderr, "fake card: %s %s\n", why, what); abort(); }
@@ -126,9 +126,10 @@ uint64_t card_msgSend(Thing* o, const char* s, uint64_t a, uint64_t b, uint64_t 
     if (is("setThreadgroupMemoryLength:atIndex:")) { if (a != 12288 || b) refuse("wrong", s); return 0; }
     if (is("dispatchThreadgroups:threadsPerThreadgroup:")) { run((uint64_t*)a, (uint64_t*)b); return 0; }
     if (is("memoryBarrierWithScope:") || is("endEncoding") || is("commit") || is("waitUntilCompleted")) return 0;
+    if (is("retain")) { o->held++; return (uint64_t)o; }
     if (is("status")) return getenv("CARD_FAILS") ? 5 : 4; // to see what follows when it does
     if (is("contents")) return (uint64_t)o->at;
-    if (is("release")) { if (o->kind == 7 && o->own) free(o->at); delete o; return 0; }
+    if (is("release")) { if (o->held) { o->held--; return 0; } if (o->kind == 7 && o->own) free(o->at); delete o; return 0; }
     refuse("does not know", s);
     return 0;
 }

@@ -441,6 +441,12 @@ kernel void turn(ARGS) {
     }
 }
 
+// A row told before the last piece of its voice was known takes it from that voice's row in the turn before (a).
+kernel void carry(ARGS) {
+    device Row& w = ((device Row*)c)[g.x];
+    if (i == 0 && (w.piece & CHOOSE)) w.piece = ((device const Row*)a)[w.piece & 63].piece;
+}
+
 // The weights of each row's last piece, and those of its place (b) unless `more`. `wide`: which step since the rows were
 // told.
 template <typename W>
