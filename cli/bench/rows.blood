@@ -1,0 +1,27 @@
+//! Whether an encoder gives the same rows on the card as on the processor: `rows <model.gguf> <voice detector> <wav> <seconds>...`.
+namespace bench.rows
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ears.tensors.Wrong, std.Malformed, std.Overflow } {
+    let a = std.os.args()
+    provide { std.tasks.PoolTasks, ears.par.Few(4), ears_metal.Metal, ears_metal.Mac(ears_metal.Pool.new()) } {
+        let v = ears.voice.read(a[1])?
+        let here = ears.large.open_on(a[0], v, false)?
+        let there = ears.large.open_on(a[0], v, true)?
+        let x = ears.voice.sound(a[2])?
+        std.sys.Stdio.eprintln("card: ${if there.away() == "" { "yes" } else { there.away() }}")
+        for s in a[3..] {
+            let sound = x[..std.num.min((std.num.parse_f64(s)? * 16000.0).to_u64(), x.len())]
+            if here.kind is .Fast(f) { if there.kind is .Fast(g) {
+                let (p, n) = f.ear.hear(sound)
+                let (q, k) = g.ear.hear(sound)
+                let (worst, sum, all): (f32, f64, f64) = (0.0, 0.0, 0.0)
+                for i in 0..std.num.min(p.len(), q.len()) {
+                    worst = worst.max((p[i] - q[i]).abs())
+                    sum += ((p[i] - q[i]) * (p[i] - q[i])).to_f64()
+                    all += (p[i] * p[i]).to_f64()
+                }
+                std.sys.Stdio.eprintln("$s s: $n and $k rows, apart by ${std.text.fmt_f64_fixed((sum / all).sqrt() * 100.0, 4)} %, $worst at most")
+            } }
+        }
+    }
+}

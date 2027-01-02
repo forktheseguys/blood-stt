@@ -142,6 +142,7 @@ pub layer Mac(move pool: Pool): ears.card.Cards needs { Metal, std.tasks.Tasks }
         for i in 0u64..2 { if done[i].wrong != "" { return ears.card.Place { card: Vec.new(), wrong: done[i].wrong.clone() } } }
         let cards = std.mem.take(mut done[1].card)
         cards[0].steps = std.mem.take(mut done[0].steps)
+        cards[0].far = cards[0].distances()
         let card = cards.pop() catch { _ => return ears.card.Place { card: Vec.new(), wrong: "failed to load card" } }
         let handle = pool.insert(move card)
         ears.card.Place { card: [handle], wrong: "" }
@@ -199,7 +200,7 @@ fn half(kernels: bool, g: ears.gguf.Gguf, b: [u8], s: str) -> Half needs { Metal
 
 /// Which of the kernels' steps. The last three are one for each kind of weights, the place of theirs in `KINDS`.
 @derive(Copy)
-enum Step { Floats, Whole, Norm, Silu, Add, Gate, Along, Share, First, Second, Turned, Spread, Heed, Taken, Lay, LookBack, LookSound, Pick, Squeeze, Sized, Swish, Turn, LookBackWide, LookSoundWide, Product(u64), Few(u64), Piece(u64) }
+enum Step { Floats, Whole, Norm, Apart, Add, Gate, Along, Share, First, Second, Turned, Spread, Heed, Taken, Lay, LookBack, LookSound, Pick, Squeeze, Sized, Swish, Turn, LookBackWide, LookSoundWide, Product(u64), Few(u64), Piece(u64) }
 
 /// Whose steps: a model asks the card to make ready only its own.
 const PARAKEET: u64 = 1
@@ -210,9 +211,9 @@ const WRITES: u64 = 8
 const WIDE: u64 = 16
 const ALL: u64 = 31
 const STEPS: [(str, u64); 24] = [
-    ("product_floats", ALL), ("product_whole", COHERE | WHISPER), ("norm", PARAKEET | WHISPER), ("silu", PARAKEET), ("add", PARAKEET | COHERE | WHISPER),
+    ("product_floats", ALL), ("product_whole", ALL), ("norm", PARAKEET | WHISPER), ("apart", PARAKEET), ("add", PARAKEET | COHERE | WHISPER),
     ("gate", PARAKEET | COHERE), ("along", PARAKEET | COHERE), ("share", PARAKEET), ("first", PARAKEET | COHERE), ("second", PARAKEET | COHERE), ("turned", PARAKEET | COHERE),
-    ("spread", WHISPER), ("heed", COHERE | WHISPER), ("taken", COHERE | WHISPER), ("lay", WRITES), ("look_back", WHISPER), ("look_sound", WHISPER), ("pick", WRITES), ("squeeze", WRITES),
+    ("spread", WHISPER), ("heed", COHERE | WHISPER), ("taken", PARAKEET | COHERE | WHISPER), ("lay", WRITES), ("look_back", WHISPER), ("look_sound", WHISPER), ("pick", WRITES), ("squeeze", WRITES),
     ("sized", COHERE), ("swish", COHERE), ("turn", COHERE), ("look_back_wide", WIDE), ("look_sound_wide", WIDE),
 ]
 
@@ -279,6 +280,8 @@ struct MetalCard {
     wide: u64,
     part: Part,
     pen: Vec<Pen>,
+    /// What each of Parakeet's layers makes of the distances between up to `HELD` rows, worked out once; 0: none.
+    far: u64,
 }
 
 /// Whose encoder it is.
@@ -357,6 +360,8 @@ const ROOM: u64 = 256
 const MORE_ROOM: u64 = 512
 /// The most rows of an encoder that are turned by their place.
 const PLACES: u64 = 1024
+/// Parakeet hears 30 s at once, half a second of silence before them and 1.5 s after.
+const HELD: u64 = 400
 /// The most bytes that what voices look at may take.
 const LOOKED: u64 = 800000000
 const NEVER: f32 = -1000000.0
@@ -677,7 +682,10 @@ fn Reading.fast(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, d: u64) -> F
         if e % 32 != 0 { fail ears.tensors.shape() }
         for l in 0..many { swung.push(r.swung(g, b, s, l, d, e)?) }
         turns = r.keep(ears.fast.turns(0, PLACES, e))
-    } else { for l in 0..many { layers.push(r.layer(g, b, s, l, d)?) } }
+    } else {
+        if d / g.setting("$s.n_heads", 1, 64)? % 32 != 0 || g.has("enc.blocks.0.attn.linear_pos.bias") { fail wrong("this model is not written for the graphics card") }
+        for l in 0..many { layers.push(r.layer(g, b, s, l, d)?) }
+    }
     let e = "enc.pre_encode"
     let ch = g.setting("$s.subsampling_channels", 8, 4096)?
     let bins = g.setting("stt.frontend.num_mels", 8, 512)?
@@ -766,6 +774,7 @@ fn MetalCard.load(g: ears.gguf.Gguf, b: [u8], s: str) -> MetalCard needs { Metal
             wide,
             part,
             pen,
+            far: 0,
         }
     }
 }
@@ -822,7 +831,7 @@ fn step_of(device: u64, library: u64, name: str) -> u64 needs { Metal } {
 fn MetalCard.free(mut m: MetalCard) needs { Metal } {
     let release = Metal.sel(c"release")
     for s in m.steps { if s != 0 { Metal.tell(s, release) } }
-    for o in [m.file, m.floats, m.queue, m.device] { Metal.tell(o, release) }
+    for o in [m.file, m.floats, m.queue, m.device, m.far] { if o != 0 { Metal.tell(o, release) } }
     if m.long > 0 { let _ = Metal.unmap(m.at, m.long) }
     m.steps.clear()
 }
@@ -841,7 +850,7 @@ fn Way.go(w: Way, step: Step, j: Job, bufs: [At], groups: Size, threads: u64) ne
 
 fn at_of(s: Step) -> u64 {
     match s {
-        .Floats => 0, .Whole => 1, .Norm => 2, .Silu => 3, .Add => 4, .Gate => 5, .Along => 6, .Share => 7, .First => 8, .Second => 9, .Turned => 10, .Spread => 11, .Heed => 12, .Taken => 13,
+        .Floats => 0, .Whole => 1, .Norm => 2, .Apart => 3, .Add => 4, .Gate => 5, .Along => 6, .Share => 7, .First => 8, .Second => 9, .Turned => 10, .Spread => 11, .Heed => 12, .Taken => 13,
         .Lay => 14, .LookBack => 15, .LookSound => 16, .Pick => 17, .Squeeze => 18, .Sized => 19, .Swish => 20, .Turn => 21, .LookBackWide => 22, .LookSoundWide => 23,
         .Product(k) => STEPS.len() + 3 * k, .Few(k) => STEPS.len() + 3 * k + 1, .Piece(k) => STEPS.len() + 3 * k + 2,
     }
@@ -875,6 +884,7 @@ const BENT: u32 = 2
 const ADDED: u32 = 3
 const HALF: u32 = 4
 const CUT: u32 = 5
+const SWUNG: u32 = 6
 
 /// c = x W^T, t rows.
 fn Way.linear(w: Way, l: Linear, x: At, c: At, t: u64, more: u32 = PLAIN, beside: u32 = 0, by: f32 = 1.0) needs { Metal } {
@@ -902,47 +912,48 @@ fn Way.sized(w: Way, s: At, x: At, c: At, t: u64, d: u64) needs { Metal } {
 
 /// Where each step leaves what it makes.
 /// `rows`: the most there is room for.
-struct Desk { x: At, y: At, z: At, q: At, k: At, v: At, far: At, p: At, near: At, apart: At, share: At, rows: u64 }
+struct Desk { x: At, y: At, z: At, q: At, k: At, v: At, far: At, p: At, near: At, apart: At, rows: u64 }
 
 fn Way.forward(w: Way, s: Forward, o: Desk, t: u64, d: u64) needs { Metal } {
     w.norm(s.norm, o.x, o.y, t, d)
-    w.linear(s.up, o.y, o.z, t)
-    w.each(.Silu, Job { k: u(s.up.n) }, t * s.up.n, [o.z, o.z, o.z, w.of(s.up.add)])
-    w.linear(s.down, o.z, o.y, t)
-    w.each(.Add, Job { k: u(d), more: 1, by: 0.5 }, t * d, [o.y, o.y, o.x, w.of(s.down.add)])
+    w.linear(s.up, o.y, o.z, t, SWUNG)
+    w.linear(s.down, o.z, o.x, t, ADDED, 0, 0.5)
 }
 
-fn Way.layer(w: Way, l: Layer, o: Desk, t: u64, d: u64, h: u64, sees: u64) needs { Metal } {
+/// `far`: what layer `l` makes of the waves for frames from t - 1 to 1 - t apart, in half floats.
+fn Way.layer(w: Way, l: Layer, o: Desk, far: At, t: u64, d: u64, h: u64, sees: u64) needs { Metal } {
     w.forward(l.first, o, t, d)
     // attention: how alike two frames are, and how far apart
     let e = d / h
-    let n = 2 * t - 1
-    w.norm(l.attn, o.x, o.y, t, d)
-    w.linear(l.q, o.y, o.z, t)
-    w.linear(l.k, o.y, o.k, t)
-    w.linear(l.v, o.y, o.v, t)
-    w.linear(l.pos, o.far, o.p, n)
-    for p in [(l.k, o.k, t), (l.v, o.v, t), (l.pos, o.p, n)] { w.each(.Add, Job { k: u(d) }, p.2 * d, [p.1, p.1, p.1, w.of(p.0.add)]) }
-    w.each(.Add, Job { k: u(d) }, t * d, [o.z, o.z, o.z, w.of(l.q.add)])
+    // as many of the distances as 32 frames side by side need
+    let n = std.num.min(t + 31, 2 * t - 1)
+    // half floats, each head from a whole float on
+    let (near, apart) = ((t * t + 1) / 2, (t * n + 1) / 2)
+    let less = 1.0 / e.to_f32().sqrt()
     let lean = w.of(l.lean)
+    w.norm(l.attn, o.x, o.y, t, d)
+    w.linear(l.q, o.y, o.z, t, SHIFTED)
+    w.linear(l.k, o.y, o.k, t, SHIFTED, 1)
+    w.linear(l.v, o.y, o.v, t, SHIFTED, 1)
     w.each(.Add, Job { k: u(d) }, t * d, [o.z, o.z, o.q, lean])
-    w.product(.Floats, Job { n: u(t), t: u(t), k: u(e), a_row: u(d), b_row: u(d), c_row: u(t), a_head: u(e), b_head: u(e), c_head: u(t * t) }, h, o.k, o.q, o.near)
-    w.each(.Add, Job { k: u(d) }, t * d, [o.z, o.z, o.q, At { b: lean.b, at: lean.at + d * 4 }])
-    w.product(.Floats, Job { n: u(n), t: u(t), k: u(e), a_row: u(d), b_row: u(d), c_row: u(n), a_head: u(e), b_head: u(e), c_head: u(t * n) }, h, o.p, o.q, o.apart)
-    w.go(.Share, Job { t: u(t), by: 1.0 / e.to_f32().sqrt() }, [o.apart, o.near, o.share, o.near], Size { x: t, y: h, z: 1 }, 32)
-    w.product(.Floats, Job { n: u(e), t: u(t), k: u(t), a_row: 1, a_step: u(d), b_row: u(t), c_row: u(d), a_head: u(e), b_head: u(t * t), c_head: u(e) }, h, o.v, o.share, o.q)
-    w.linear(l.out, o.q, o.y, t)
-    w.each(.Add, Job { k: u(d), more: 1 }, t * d, [o.y, o.y, o.x, w.of(l.out.add)])
+    w.each(.Add, Job { k: u(d), beside: 1 }, t * d, [o.z, o.z, o.y, At { b: lean.b, at: lean.at + d * 4 }])
+    w.product(.Whole, Job { n: u(t), t: u(t), k: u(e), a_row: u(d), b_row: u(d), c_row: u(t), a_head: u(e), b_head: u(e), c_head: u(near), more: HALF, by: less }, h, o.k, o.q, o.near)
+    w.product(.Apart, Job { n: u(n), t: u(t), k: u(e), a_row: u(2 * d), b_row: u(d), c_row: u(n), a_head: u(e / 2), b_head: u(e), c_head: u(apart), more: HALF, by: less, beside: 1 }, h, far, o.y, o.apart)
+    w.go(.Share, Job { t: u(t), a_row: u(n), a_head: u(2 * apart), c_head: u(2 * near) }, [o.apart, o.near, o.near, o.near], Size { x: t, y: h, z: 1 }, 32)
+    w.product(.Taken, Job { n: u(e), t: u(t), k: u(t), a_row: u(t), b_row: u(d), c_row: u(d), a_head: u(2 * near), b_head: u(e), c_head: u(e) }, h, o.near, o.v, o.q)
+    w.linear(l.out, o.q, o.x, t, ADDED)
     // each channel along the frames
     w.norm(l.conv, o.x, o.y, t, d)
     w.linear(l.up, o.y, o.z, t)
     w.each(.Gate, Job { k: u(d) }, t * d, [o.z, o.z, o.y, w.of(l.up.add)])
     w.each(.Along, Job { t: u(t), k: u(d), more: u(sees) }, t * d, [o.y, o.y, o.z, w.of(l.along)])
-    w.linear(l.down, o.z, o.y, t)
-    w.each(.Add, Job { k: u(d), more: 1 }, t * d, [o.y, o.y, o.x, w.of(l.down.add)])
+    w.linear(l.down, o.z, o.x, t, ADDED)
     w.forward(l.second, o, t, d)
     w.norm(l.norm, o.x, o.x, t, d)
 }
+
+/// What the layer `l` makes of the waves for `n` distances, kept as half floats: the card has room for more of them.
+fn Way.distances(w: Way, l: Layer, waves: At, c: At, n: u64, beside: u32) needs { Metal } { w.linear(l.pos, waves, c, n, HALF, beside) }
 
 /// How many rows look at the others at a time: all at once would take a lot of room for a long sound.
 const ROWS: u64 = 512
@@ -1012,6 +1023,29 @@ fn laid(sizes: [u64]) -> (Vec<u64>, u64) {
     (starts, all)
 }
 
+/// The half floats a layer makes of the distances between up to `HELD` rows, in bytes.
+fn MetalCard.stretch(m: MetalCard) -> u64 { (2 * HELD - 1) * m.d * 2 }
+
+/// `far` of the card. It works them out while the rest of the model is read; 0 when it has no room, and then each
+/// sound does.
+fn MetalCard.distances(m: MetalCard) -> u64 needs { Metal } {
+    let .Fast(f) = m.part else { return 0 }
+    if f.layers.len() == 0 { return 0 }
+    let pool = Metal.enter()
+    defer Metal.leave(pool)
+    let waves = m.shown(ears.card.waves(HELD, m.d))
+    if waves == 0 { return 0 }
+    defer Metal.tell(waves, Metal.sel(c"release"))
+    let out = m.room(f.layers.len() * m.stretch() / 4)
+    if out == 0 { return 0 }
+    let commands = Metal.ask(m.queue, Metal.sel(c"commandBuffer"))
+    let .Some(w) = m.way(commands) else { return 0 }
+    for l in 0..f.layers.len() { w.distances(f.layers[l], At { b: waves, at: 0 }, At { b: out, at: l * m.stretch() }, 2 * HELD - 1, 1) }
+    Metal.tell(w.to, Metal.sel(c"endEncoding"))
+    Metal.tell(commands, Metal.sel(c"commit"))
+    out
+}
+
 fn MetalCard.run(m: MetalCard, x: [f32], t: u64) -> Option<Vec<f32>> needs { Metal } {
     let pool = Metal.enter()
     defer Metal.leave(pool)
@@ -1067,10 +1101,10 @@ fn MetalCard.table(m: MetalCard, t: u64) -> Option<(Vec<u64>, Desk)> needs { Met
     let more = if m.pen.len() > 0 { std.num.max(d, m.pen[0].d) } else { d }
     let n = 2 * t - 1
     let some = h * (std.num.min(t, ROWS) * t + 1) / 2
-    // x, y, z, q, k, v, near, then p, apart, share
+    // x, y, z, q, k, v, near, then p, apart
     let sizes = match m.part {
-        .Whisper(f) => [t * d, t * d, std.num.max(2 * t * 3 * f.bins, t * std.num.max(m.wide, 3 * d)), t * d, t * d, t * d, some, 1, 1, 1]
-        .Fast(f) => if f.swung.len() > 0 { [t * d, t * more, t * std.num.max(std.num.max(m.wide, 2 * d), more), t * more, t * d, t * d, some, t * m.wide, 1, 1] } else { [t * d, t * d, t * std.num.max(m.wide, 2 * d), t * d, t * d, t * d, h * t * t, n * d, h * t * n, h * t * t] }
+        .Whisper(f) => [t * d, t * d, std.num.max(2 * t * 3 * f.bins, t * std.num.max(m.wide, 3 * d)), t * d, t * d, t * d, some, 1, 1]
+        .Fast(f) => if f.swung.len() > 0 { [t * d, t * more, t * std.num.max(std.num.max(m.wide, 2 * d), more), t * more, t * d, t * d, some, t * m.wide, 1] } else { [t * d, t * d, t * std.num.max(m.wide, 2 * d), t * d, t * d, t * d, h * (t * t + 1) / 2 + h, if t > HELD || m.far == 0 { (n * d + 1) / 2 } else { 1 }, h * (t * std.num.min(n, t + 31) + 1) / 2 + h] }
     }
     let (starts, all) = laid(sizes)
     // what the first steps of the fast ones need is free again for their layers
@@ -1079,13 +1113,13 @@ fn MetalCard.table(m: MetalCard, t: u64) -> Option<(Vec<u64>, Desk)> needs { Met
     if room == 0 { return .None }
     let rooms: Vec<u64> = [room]
     let far = At { b: room, at: 0 }
-    if m.part is .Fast(f) { if f.layers.len() > 0 {
+    if m.part is .Fast(f) { if f.layers.len() > 0 && (t > HELD || m.far == 0) {
         far.b = m.shown(ears.card.waves(t, d))
         if far.b == 0 { Metal.tell(room, Metal.sel(c"release")); return .None }
         rooms.push(far.b)
     } }
     // the waves of fewer rows are the middle of these: `Way.fast` starts further
-    .Some((rooms, Desk { x: At { b: room, at: starts[0] }, y: At { b: room, at: starts[1] }, z: At { b: room, at: starts[2] }, q: At { b: room, at: starts[3] }, k: At { b: room, at: starts[4] }, v: At { b: room, at: starts[5] }, far, p: At { b: room, at: starts[7] }, near: At { b: room, at: starts[6] }, apart: At { b: room, at: starts[8] }, share: At { b: room, at: starts[9] }, rows: t }))
+    .Some((rooms, Desk { x: At { b: room, at: starts[0] }, y: At { b: room, at: starts[1] }, z: At { b: room, at: starts[2] }, q: At { b: room, at: starts[3] }, k: At { b: room, at: starts[4] }, v: At { b: room, at: starts[5] }, far, p: At { b: room, at: starts[7] }, near: At { b: room, at: starts[6] }, apart: At { b: room, at: starts[8] }, rows: t }))
 }
 
 /// `n` frames of bands become `r` rows, left in `o.x`.
@@ -1234,7 +1268,7 @@ fn MetalCard.write(m: MetalCard, bands: ([f32], u64) -> Vec<f32>, x: [f32], mut 
     if desk == 0 { return .None }
     defer Metal.tell(desk, release)
     let near = At { b: desk, at: starts[6] }
-    let pen = Desk { x: At { b: desk, at: starts[0] }, y: At { b: desk, at: starts[1] }, z: At { b: desk, at: starts[2] }, q: At { b: desk, at: starts[3] }, k: At { b: desk, at: starts[4] }, v: At { b: desk, at: starts[5] }, near, far: near, p: At { b: desk, at: starts[8] }, apart: near, share: near, rows: VOICES }
+    let pen = Desk { x: At { b: desk, at: starts[0] }, y: At { b: desk, at: starts[1] }, z: At { b: desk, at: starts[2] }, q: At { b: desk, at: starts[3] }, k: At { b: desk, at: starts[4] }, v: At { b: desk, at: starts[5] }, near, far: near, p: At { b: desk, at: starts[8] }, apart: near, rows: VOICES }
     let who = At { b: desk, at: starts[7] }
     let heard = Kept { b: m.room(voices * voice / 4), rows: long, voice }
     if heard.b == 0 { return .None }
@@ -1361,7 +1395,10 @@ fn Way.fast(w: Way, m: MetalCard, f: Fast, o: Desk, sound: u64, t: u64, r: u64) 
     w.each(.Add, Job { k: u(d), by: f.grow }, r * d, [o.x, o.x, o.x, w.of(f.out.add)])
     for l in f.swung { w.swung(l, o, f.turns, r, d, h, f.sees) }
     if f.layers.len() == 0 { return }
-    let o = o
-    o.far = At { b: o.far.b, at: o.far.at + (o.rows - r) * d * 4 }
-    for l in f.layers { w.layer(l, o, r, d, h, f.sees) }
+    // the middle of what was made for more rows
+    let held = o.far.b == o.x.b
+    for l in 0..f.layers.len() {
+        if !held { w.distances(f.layers[l], At { b: o.far.b, at: o.far.at + (o.rows - r) * d * 4 }, o.p, 2 * r - 1, 0) }
+        w.layer(f.layers[l], o, if held { At { b: m.far, at: l * m.stretch() + (HELD - r) * d * 2 } } else { o.p }, r, d, h, f.sees)
+    }
 }

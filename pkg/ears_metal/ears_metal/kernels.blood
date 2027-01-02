@@ -188,13 +188,14 @@ static float bent(float v) {
 }
 
 // What becomes of a product, all in one step: `more` 0, kept as it is; 1, shifted by s; 2, then bent; 3, shifted and
-// added, scaled, to what is there; 4, scaled and kept as a half float; 5, shifted and cut at zero.
+// added, scaled, to what is there; 4, scaled and kept as a half float; 5, shifted and cut at zero; 6, shifted and bent
+// as Parakeet's layers do.
 static void leave(constant Job& p, device float* c, device const float* s, uint n, uint t, float v) {
     if (n >= p.n || t >= p.t) return;
     const uint j = t * p.c_row + n;
     if (p.more == 4) { ((device half*)c)[j] = half(v * p.by); return; }
     if (p.more) v += s[n];
-    c[j] = p.more == 3 ? c[j] + v * p.by : p.more == 2 ? bent(v) : p.more == 5 ? max(v, 0.0f) : v;
+    c[j] = p.more == 3 ? c[j] + v * p.by : p.more == 2 ? bent(v) : p.more == 5 ? max(v, 0.0f) : p.more == 6 ? v / (1.0f + exp(-v)) : v;
 }
 static void keep(constant Job& p, device float* c, device const float* s, uint n, uint t, thread simdgroup_matrix<float, 8, 8>& m) {
     leave(p, c, s, n, t, m.thread_elements()[0]);
@@ -221,6 +222,11 @@ void product(constant Job& p, device const uchar* a, device const float* b, devi
 
 kernel void product_floats(ARGS) { product<Floats, float, true>(p, a, b, c, s, g, i); }
 kernel void product_whole(ARGS) { product<Whole, float, false>(p, a, b, c, s, g, i); }
+
+// How far apart t frames are, for one head. a: a row of half floats for each distance, from t - 1 to 1 - t. 32 frames
+// need t + 31 of them, no more: their rows of c start at the one the last of them needs first (`share` knows).
+static uint last_of(constant Job& p, uint t) { return min(t | 31, p.t - 1); }
+kernel void apart(ARGS) { product<Halves, float, false>(p, a + (p.t - 1 - last_of(p, g.x * 32)) * p.a_row, b, c, s, g, i); }
 
 // c[t][n] = sum over k of a[t][k] b[k][n], where values side by side are read together on both sides: what each
 // row takes of the others. Any number of k.
@@ -294,13 +300,6 @@ kernel void swish(ARGS) {
 }
 
 // Value by value, 256 a group; `s` is one row of k.
-kernel void silu(ARGS) {
-    const uint j = g.x * 256 + i;
-    if (j >= p.n) return;
-    const float v = b[j] + s[j % p.k];
-    c[j] = v / (1.0f + exp(-v));
-}
-
 kernel void add(ARGS) {
     const uint j = g.x * 256 + i;
     if (j >= p.n) return;
@@ -329,23 +328,20 @@ kernel void along(ARGS) {
     c[j] = v / (1.0f + exp(-v));
 }
 
-// What each frame takes of the others: near (b), and how far apart (a, 2 t - 1 a row). A group of 32 a row.
+// What each frame takes of the others: near (b), and how far apart (a, from `apart`, rows of `a_row`), all in half
+// floats. A group of 32 a row.
 kernel void share(ARGS) {
     const uint r = g.x;
-    device const float* x = b + (g.y * p.t + r) * p.t;
-    device const float* far = (device const float*)a + (g.y * p.t + r) * (2 * p.t - 1) + p.t - 1 - r;
-    device float* y = c + (g.y * p.t + r) * p.t;
+    device const half* x = (device const half*)b + g.y * p.c_head + r * p.t;
+    device const half* far = (device const half*)a + g.y * p.a_head + r * p.a_row + last_of(p, r) - r;
+    device half* y = (device half*)c + g.y * p.c_head + r * p.t;
     float top = -1e30f;
-    for (uint j = i; j < p.t; j += 32) top = max(top, (x[j] + far[j]) * p.by);
+    for (uint j = i; j < p.t; j += 32) top = max(top, float(x[j]) + float(far[j]));
     top = simd_max(top);
     float sum = 0;
-    for (uint j = i; j < p.t; j += 32) {
-        const float v = exp((x[j] + far[j]) * p.by - top);
-        y[j] = v;
-        sum += v;
-    }
+    for (uint j = i; j < p.t; j += 32) sum += exp(float(x[j]) + float(far[j]) - top);
     const float by = 1.0f / simd_sum(sum);
-    for (uint j = i; j < p.t; j += 32) y[j] *= by;
+    for (uint j = i; j < p.t; j += 32) y[j] = half(exp(float(x[j]) + float(far[j]) - top) * by);
 }
 
 // What is below zero is cut, or bent (`more`).
