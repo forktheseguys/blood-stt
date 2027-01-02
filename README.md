@@ -329,7 +329,7 @@ for f in silero_vad.onnx.gz tinylid.bin.gz fr-de.tzf.gz; do
 done
 ```
 
-Write down a file (WAV, one channel, 16 bits, 16 kHz):
+Write down a file (WAV of 8, 16, 24 or 32 bits, at any rate and with any number of channels):
 
 ```sh
 out/blood-stt file fr-de.tzf.gz silero_vad.onnx.gz language=fr voice.wav
