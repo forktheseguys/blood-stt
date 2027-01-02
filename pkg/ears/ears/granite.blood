@@ -1,0 +1,453 @@
+//! Granite Speech (IBM), written from its published architecture: an encoder whose rows look at one another inside
+//! parts of a few seconds, which tells itself halfway what it believes was said. Then either a choice of a piece for
+//! each row, or a language model that reads a few rows for each part of the sound and writes.
+namespace ears.granite
+
+const HOP: u64 = 160
+const FFT: u64 = 512
+/// The most pieces it writes for one hearing.
+const MOST: u64 = 448
+
+struct Hear {
+    waves: ears.linear.Packed,
+    bands: ears.linear.Packed,
+    /// Are bands given with how they change?
+    moves: bool,
+    first: ears.linear.Linear,
+    layers: Vec<Layer>,
+    ctc: ears.linear.Linear,
+    back: ears.linear.Linear,
+    /// After how many layers it tells itself what it believes.
+    told: u64,
+    part: u64,
+    heads: u64,
+    d: u64,
+}
+
+struct Forward { norm: ears.fast.Norm, up: ears.linear.Linear, down: ears.linear.Linear }
+
+struct Layer {
+    first: Forward,
+    norm: ears.fast.Norm,
+    q: ears.linear.Linear,
+    kv: ears.linear.Linear,
+    out: ears.linear.Linear,
+    /// A row for each distance, from a row's own past to what follows it.
+    far: ears.linear.Packed,
+    conv: Conv,
+    second: Forward,
+    last: ears.fast.Norm,
+    /// Does this layer give one row for two?
+    halves: bool,
+}
+
+struct Conv { norm: ears.fast.Norm, up: ears.linear.Linear, w: Vec<f32>, grow: Vec<f32>, add: Vec<f32>, down: ears.linear.Linear }
+
+struct Found { layer: Vec<Layer>, wrong: str }
+
+fn Forward.add_to(s: Forward, mut x: [f32], t: u64) needs { std.tasks.Tasks } {
+    let d = s.up.k()
+    let b = ears.par.block(t, 2 * t * d * s.up.n())
+    std.tasks.par_for_chunks_mut(mut x, b * d, { _: u64, mut o: [f32] => {
+        let r = o.len() / d
+        let y = o.to_vec()
+        s.norm.run(mut y)
+        let z = s.up.here(y, r)
+        ears.num.silu(mut z)
+        ears.num.axpy1(mut o, 0.5, s.down.here(z, r))
+    } })
+}
+
+fn Conv.run(s: Conv, x: [f32], t: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = s.down.k()
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let both = s.up.apply(y, t)
+    let z = ears.parts.cut(both, 2 * n, 0, n)
+    let gate = ears.parts.cut(both, 2 * n, n, 2 * n)
+    ears.num.sigmoids(mut gate)
+    ears.num.times(mut z, gate)
+    let y = ears.parts.along(z, t, n, s.w, [], (s.w.len() / n - 1) / 2)
+    for i in 0..t {
+        ears.num.times(mut y[i * n..(i + 1) * n], s.grow)
+        ears.num.add(mut y[i * n..(i + 1) * n], s.add)
+    }
+    ears.num.silu(mut y)
+    y
+}
+
+/// What each row takes from those of its part.
+fn Layer.look(s: Layer, x: [f32], t: u64, m: Hear) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let q = s.q.apply(y, t)
+    let kv = s.kv.apply(y, t)
+    let h = m.heads
+    let w = s.q.n()
+    let e = w / h
+    let part = m.part
+    let less = 1.0 / e.to_f32().sqrt()
+    let out = Vec.filled<f32>(t * w, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, part * w, { c: u64, mut o: [f32] => {
+        let from = c * part
+        let n = o.len() / w
+        for head in 0..h {
+            let keys = ears.linear.Packed.from_rows_at(kv, 2 * w, from * 2 * w + head * e, n, e)
+            let vals = ears.linear.Packed.from_cols_at(kv, 2 * w, from * 2 * w + w + head * e, n, e)
+            let i: u64 = 0
+            while i < n {
+                let r = std.num.min(n - i, 32)
+                let ask = Vec.with_capacity<f32>(r * e)
+                for j in i..i + r { ears.num.append(mut ask, q[(from + j) * w + head * e..(from + j) * w + (head + 1) * e]) }
+                ears.num.scale(mut ask, less)
+                let a = keys.times(ask, r, [])
+                let far = s.far.times(ask, r, [])
+                let all = 2 * part - 1
+                for j in 0..r {
+                    let at = j * all + part - 1 - (i + j)
+                    ears.num.add(mut a[j * n..(j + 1) * n], far[at..at + n])
+                    ears.num.softmax(mut a[j * n..(j + 1) * n])
+                }
+                let seen = vals.times(a, r, [])
+                for j in 0..r { ears.num.put(mut o[(i + j) * w + head * e..(i + j) * w + (head + 1) * e], seen[j * e..(j + 1) * e]) }
+                i += r
+            }
+        }
+    } })
+    s.out.apply(out, t)
+}
+
+/// `x` past the layer, and how many rows are left.
+fn Layer.run(s: Layer, move x: Vec<f32>, t: u64, m: Hear) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let d = m.d
+    let t = t
+    s.first.add_to(mut x, t)
+    let seen = s.look(x, t, m)
+    ears.num.add(mut x, seen)
+    let y = s.conv.run(x, t)
+    if s.halves {
+        let n = s.conv.down.k()
+        let to = t / 2
+        let kept = Vec.with_capacity<f32>(to * n)
+        let pairs = Vec.with_capacity<f32>(to * d)
+        for i in 0..to {
+            ears.num.append(mut kept, y[2 * i * n..(2 * i + 1) * n])
+            ears.num.append(mut pairs, x[2 * i * d..(2 * i + 1) * d])
+            ears.num.add(mut pairs[i * d..(i + 1) * d], x[(2 * i + 1) * d..(2 * i + 2) * d])
+        }
+        ears.num.scale(mut pairs, 0.5)
+        x = pairs
+        y = kept
+        t = to
+    }
+    ears.num.add(mut x, s.conv.down.apply(y, t))
+    s.second.add_to(mut x, t)
+    s.last.run(mut x)
+    (x, t)
+}
+
+/// The bands of the sound, two frames of 10 ms a row, and how many rows.
+fn Hear.listen(m: Hear, x: [f32]) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let many = x.len() / HOP
+    let n = if m.moves { (many + 1) / 2 * 2 } else { many / 2 * 2 }
+    let half = m.waves.k / 2
+    // mirrored at both ends
+    let long = std.num.max(x.len(), (n - 1) * HOP + 1)
+    let see = Vec.filled<f32>(2 * half + long, 0.0)
+    ears.num.put(mut see[half..half + x.len()], x)
+    for i in 0..half {
+        see[half - 1 - i] = see[half + 1 + i]
+        see[half + long + i] = see[half + long - 2 - i]
+    }
+    let (bands, all) = ears.parts.heard(see, m.waves, m.bands, m.waves.k, HOP, 0.0000000001)
+    let bins = m.bands.n
+    bands.truncate(std.num.min(n, all) * bins)
+    ears.num.scale(mut bands, 0.43429448)
+    let least = ears.num.largest(bands) - 8.0
+    ears.num.map8(mut bands, { v => (ears.num.max8(v, std.simd.f32x8.splat(least)) + std.simd.f32x8.splat(4.0)) * std.simd.f32x8.splat(0.25) })
+    if !m.moves { return (bands, n / 2) }
+    let out = Vec.with_capacity<f32>(2 * n * bins)
+    for i in 0..n {
+        ears.num.append(mut out, bands[i * bins..(i + 1) * bins])
+        let (next, last) = (std.num.min(i + 1, n - 1), if i > 0 { i - 1 } else { 0 })
+        for j in 0..bins { out.push(0.5 * (bands[next * bins + j] - bands[last * bins + j])) }
+    }
+    (out, n / 2)
+}
+
+/// The rows of the sound, how many, and those after the layers of `also`, counted from one.
+fn Hear.hear(m: Hear, x: [f32], also: [u64]) -> (Vec<f32>, u64, Vec<Vec<f32>>) needs { std.tasks.Tasks } {
+    let (bands, t) = m.listen(x)
+    let y = m.first.apply(bands, t)
+    let kept: Vec<Vec<f32>> = []
+    for l in 0..m.layers.len() {
+        let (z, n) = m.layers[l].run(move y, t, m)
+        y = z
+        t = n
+        for k in also { if k == l + 1 { kept.push(y.clone()) } }
+        if l + 1 != m.told { continue }
+        let all = m.ctc.n()
+        // a few rows at a time: there may be many pieces
+        let i: u64 = 0
+        while i < t {
+            let r = std.num.min(t - i, 64)
+            let a = m.ctc.apply(y[i * m.d..(i + r) * m.d], r)
+            for j in 0..r { ears.num.softmax(mut a[j * all..(j + 1) * all]) }
+            ears.num.add(mut y[i * m.d..(i + r) * m.d], m.back.apply(a, r))
+            i += r
+        }
+    }
+    (y, t, kept)
+}
+
+fn Forward.load(g: ears.gguf.Gguf, b: [u8], k: str, norm: str, d: u64, wide: u64) -> Forward fails { ears.tensors.Wrong } {
+    let (up, down) = if g.has("$k.up.weight") { ("up", "down") } else { ("linear1", "linear2") }
+    Forward { norm: ears.fast.Norm.load(g, b, norm, d)?, up: g.linear(b, "$k.$up", wide, d)?, down: g.linear(b, "$k.$down", d, wide)? }
+}
+
+/// Sizes that all layers share.
+@derive(Copy)
+struct Size { d: u64, wide: u64, inner: u64, e: u64, many: u64, sees: u64, part: u64, far: u64 }
+
+fn Layer.load(g: ears.gguf.Gguf, b: [u8], k: str, z: Size, halves: bool) -> Layer fails { ears.tensors.Wrong } {
+    let n = z.many
+    let grow = g.vec(b, "$k.conv.bn.weight", n)?
+    let add = g.vec(b, "$k.conv.bn.bias", n)?
+    let mean = g.vec(b, "$k.conv.bn.running_mean", n)?
+    let spread = g.vec(b, "$k.conv.bn.running_var", n)?
+    for i in 0..n {
+        grow[i] = grow[i] / (spread[i] + 0.00001).sqrt()
+        add[i] -= mean[i] * grow[i]
+    }
+    let all = g.vec(b, "$k.attn.rel_pos_emb.weight", (2 * z.far + 1) * z.e)?
+    let far = Vec.with_capacity<f32>((2 * z.part - 1) * z.e)
+    for i in 0..2 * z.part - 1 {
+        let at = z.far + z.part - 1 - i
+        ears.num.append(mut far, all[at * z.e..(at + 1) * z.e])
+    }
+    let last = if g.has("$k.norm_out.weight") { "$k.norm_out" } else { "$k.norm_post" }
+    Layer {
+        first: Forward.load(g, b, "$k.ff1", "$k.norm_ff1", z.d, z.wide)?,
+        norm: ears.fast.Norm.load(g, b, "$k.norm_attn", z.d)?,
+        q: g.linear(b, "$k.attn.q", z.inner, z.d)?,
+        kv: g.linear(b, "$k.attn.kv", 2 * z.inner, z.d)?,
+        out: g.linear(b, "$k.attn.out", z.d, z.inner)?,
+        far: ears.linear.Packed.from_rows(far, 2 * z.part - 1, z.e),
+        conv: Conv {
+            norm: ears.fast.Norm.load(g, b, "$k.norm_conv", z.d)?,
+            up: g.linear(b, "$k.conv.pointwise1", 2 * n, z.d)?,
+            w: ears.num.transpose(g.vec(b, "$k.conv.depthwise.weight", n * z.sees)?, n, z.sees),
+            grow,
+            add,
+            down: g.linear(b, "$k.conv.pointwise2", z.d, n)?,
+        },
+        second: Forward.load(g, b, "$k.ff2", "$k.norm_ff2", z.d, z.wide)?,
+        last: ears.fast.Norm.load(g, b, last, z.d)?,
+        halves,
+    }
+}
+
+fn found(g: ears.gguf.Gguf, b: [u8], k: str, z: Size, halves: bool) -> Found {
+    let x = Layer.load(g, b, k, z, halves) catch { e => return Found { layer: Vec.new(), wrong: e.why } }
+    Found { layer: [x], wrong: "" }
+}
+
+/// The encoder whose settings start with `s`.
+fn Hear.load(g: ears.gguf.Gguf, b: [u8], s: str) -> Hear needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let d = g.setting("$s.hidden", 32, 4096)?
+    let heads = g.setting("$s.n_heads", 1, 64)?
+    let e = g.setting("$s.head_dim", 8, 1024)?
+    let bins = g.setting("stt.frontend.num_mels", 8, 512)?
+    let win = g.setting("stt.frontend.win_length", 64, FFT)?
+    let wide = g.setting("$s.feedforward_mult", 0, 16) catch { _ => 0u64 }
+    wide = if wide > 0 { wide * d } else { g.setting("$s.intermediate", 32, 32768)? }
+    let z = Size { d, wide, inner: heads * e, e, many: d * g.setting("$s.conv_expansion", 1, 8)?, sees: g.setting("$s.conv_kernel_size", 1, 63)?, part: g.setting("$s.context_size", 1, 4096)?, far: g.setting("$s.max_pos_emb", 1, 4096)? }
+    let moves = g.number("stt.frontend.deltas", 0.0) != 0.0
+    let wants = bins * 2 * (if moves { 2 } else { 1 })
+    if d % 32 != 0 || z.part > z.far || g.setting("$s.input_dim", wants, wants)? != wants || g.setting("stt.frontend.hop_length", HOP, HOP)? != HOP || g.setting("stt.frontend.n_fft", FFT, FFT)? != FFT || win % 2 != 0 { fail ears.tensors.shape() }
+    let halves = g.numbers("$s.subsample_layers")
+    let many = g.setting("$s.n_layers", 1, 128)?
+    let which: Vec<(u64, bool)> = []
+    for l in 0..many {
+        let half = false
+        for k in halves { half = half || k == l }
+        which.push((l, half))
+    }
+    let read = std.tasks.par_map_dynamic(which, 1) { l => found(g, b, "enc.blocks.${l.0}", z, l.1) }
+    let layers: Vec<Layer> = []
+    for i in 0..read.len() {
+        if read[i].wrong != "" { fail ears.tensors.Wrong { why: read[i].wrong.clone() } }
+        layers.append_move(std.mem.take(mut read[i].layer))
+    }
+    let all = g.setting("$s.output_dim", 2, 1 << 20)?
+    Hear {
+        waves: ears.parts.waves(g.vec(b, "frontend.window", win)?, FFT),
+        bands: ears.linear.Packed.from_rows(g.vec(b, "frontend.mel_filterbank", bins * (FFT / 2 + 1))?, bins, FFT / 2 + 1),
+        moves,
+        first: g.linear(b, "enc.input_linear", d, wants)?,
+        layers,
+        ctc: g.linear(b, "enc.ctc_proj", all, d)?,
+        back: g.linear(b, "enc.ctc_bypass", d, all)?,
+        told: g.setting("$s.self_cond_layer", 1, many) catch { _ => many / 2 },
+        part: z.part,
+        heads,
+        d,
+    }
+}
+
+/// The one that only chooses (Granite Speech 5 TurboCTC): a row every 80 ms.
+pub struct Turbo { ear: Hear, blank: u64, names: Vec<str> }
+
+pub fn Turbo.hear(m: Turbo, x: [f32]) -> str needs { std.tasks.Tasks } {
+    if x.len() < 4 * m.ear.waves.k { return "" }
+    let (y, t, _) = m.ear.hear(x, [])
+    let said: Vec<u64> = []
+    for k in ears.fast.ctc_greedy_of(m.ear.ctc.apply(y, t), t, m.ear.ctc.n(), m.blank) { said.push(k.id.to_u64()) }
+    ears.whisper.spelled(m.names, said)
+}
+
+pub fn Turbo.load(g: ears.gguf.Gguf, b: [u8]) -> Turbo needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let ear = Hear.load(g, b, "stt.granite5_ctc.encoder")?
+    if g.pieces.len() < ear.ctc.n() { fail ears.tensors.shape() }
+    Turbo { ear, blank: g.setting("stt.granite5_ctc.blank_id", 0, g.pieces.len() - 1)?, names: g.pieces.clone() }
+}
+
+/// A look from rows `q` at rows `k`, after which the rows are brought to one size.
+struct Look { q: ears.linear.Linear, k: ears.linear.Linear, v: ears.linear.Linear, out: ears.linear.Linear, norm: ears.fast.Norm }
+
+struct Step { own: Look, cross: Look, up: ears.linear.Linear, down: ears.linear.Linear, norm: ears.fast.Norm }
+
+/// The ones with a language model.
+pub struct Granite {
+    ear: Hear,
+    /// Layers whose rows are read too, before those of the last one.
+    also: Vec<u64>,
+    /// Every `part` rows of the sound become as many as there are in `asks`.
+    asks: Vec<f32>,
+    part: u64,
+    steps: Vec<Step>,
+    heads: u64,
+    out: ears.linear.Linear,
+    teller: ears.teller.Teller,
+    names: Vec<str>,
+    before: Vec<u64>,
+    after: Vec<u64>,
+    end: u64,
+}
+
+fn Look.add_to(s: Look, mut x: [f32], t: u64, y: [f32], n: u64, h: u64, sight: [(u64, u64)]) needs { std.tasks.Tasks } {
+    let seen = ears.parts.look(s.q.apply(x, t), s.k.apply(y, n), s.v.apply(y, n), t, n, h, sight)
+    ears.num.add(mut x, s.out.apply(seen, t))
+    s.norm.run(mut x)
+}
+
+pub fn Granite.hear(m: Granite, x: [f32]) -> str needs { std.tasks.Tasks } {
+    if x.len() < 4 * m.ear.waves.k { return "" }
+    let (y, t, kept) = m.ear.hear(x, m.also)
+    let d = m.ear.d
+    let w = d * (kept.len() + 1)
+    let parts = (t + m.part - 1) / m.part
+    let rows = Vec.with_capacity<f32>(parts * m.part * w)
+    for i in 0..t {
+        for k in kept { ears.num.append(mut rows, k[i * d..(i + 1) * d]) }
+        ears.num.append(mut rows, y[i * d..(i + 1) * d])
+    }
+    for _ in t * w..parts * m.part * w { rows.push(0.0) }
+    let to = m.steps[0].own.q.k()
+    let few = m.asks.len() / to
+    let n = parts * few
+    let z = Vec.with_capacity<f32>(n * to)
+    let own: Vec<(u64, u64)> = []
+    let over: Vec<(u64, u64)> = []
+    for i in 0..parts { ears.num.append(mut z, m.asks); for _ in 0..few {
+        own.push((i * few, (i + 1) * few))
+        over.push((i * m.part, (i + 1) * m.part))
+    } }
+    for s in m.steps {
+        let was = z.clone()
+        s.own.add_to(mut z, n, was, n, m.heads, own)
+        s.cross.add_to(mut z, n, rows, parts * m.part, m.heads, over)
+        let y = s.up.apply(z, n)
+        ears.num.gelu(mut y)
+        ears.num.add(mut z, s.down.apply(y, n))
+        s.norm.run(mut z)
+    }
+    let sound = m.out.apply(z, n)
+    ears.num.scale(mut sound, m.teller.grow)
+    let all = Vec.new<f32>()
+    for id in m.before { all.append_move(m.teller.row(id)) }
+    all.append_move(sound)
+    for id in m.after { all.append_move(m.teller.row(id)) }
+    let desk = m.teller.sit([], 0)
+    let y = m.teller.feed(mut desk, all, m.before.len() + n + m.after.len())
+    ears.whisper.spelled(m.names, m.teller.write(mut desk, y, [m.end], MOST))
+}
+
+fn Look.load(g: ears.gguf.Gguf, b: [u8], k: str, norm: str, d: u64, n: u64) -> Look fails { ears.tensors.Wrong } {
+    Look { q: g.linear(b, "$k.q", d, d)?, k: g.linear(b, "$k.k", d, n)?, v: g.linear(b, "$k.v", d, n)?, out: g.linear(b, "$k.out", d, d)?, norm: ears.fast.Norm.load(g, b, norm, d)? }
+}
+
+/// The language model whose settings start with `s`.
+fn teller(g: ears.gguf.Gguf, b: [u8], s: str) -> ears.teller.Teller needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let teller = ears.qwen.teller(g, b, s, "dec.blocks")?
+    teller.grow = g.number("$s.embedding_multiplier", 1.0).to_f32()
+    teller.adds = g.number("$s.residual_multiplier", 1.0).to_f32()
+    teller.sharp = g.number("$s.attention_multiplier", 0.0).to_f32()
+    teller
+}
+
+pub fn Granite.load(g: ears.gguf.Gguf, b: [u8]) -> Granite needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let ear = Hear.load(g, b, "stt.granite.encoder")?
+    let s = "stt.granite.projector"
+    let d = g.setting("$s.hidden", 32, 8192)?
+    let n = g.setting("$s.encoder_hidden_size", 32, 32768)?
+    let wide = g.setting("$s.intermediate", 32, 32768)?
+    let heads = g.setting("$s.n_heads", 1, 128)?
+    let also = g.numbers("stt.granite.encoder.cat_hidden_layers")
+    let part = g.setting("stt.granite.window_size", 1, 1000) catch { _ => 15u64 }
+    let few = part / (g.setting("stt.granite.downsample_rate", 1, part) catch { _ => 5u64 })
+    if d % 32 != 0 || d % heads != 0 || n != ear.d * (also.len() + 1) || g.setting("$s.cross_attn_frequency", 1, 1)? != 1 { fail ears.tensors.shape() }
+    let asks = g.vec(b, "proj.query", few * d)?
+    ears.fast.Norm.load(g, b, "proj.qformer.final_norm", d)?.run(mut asks)
+    let steps: Vec<Step> = []
+    for l in 0..g.setting("$s.n_layers", 1, 32)? {
+        let k = "proj.qformer.blocks.$l"
+        steps.push(Step {
+            own: Look.load(g, b, "$k.self_attn", "$k.norm_self_attn", d, d)?,
+            cross: Look.load(g, b, "$k.cross_attn", "$k.norm_cross_attn", d, n)?,
+            up: g.linear(b, "$k.ffn.up", wide, d)?,
+            down: g.linear(b, "$k.ffn.down", d, wide)?,
+            norm: ears.fast.Norm.load(g, b, "$k.norm_ffn", d)?,
+        })
+    }
+    let teller = teller(g, b, "stt.granite.decoder")?
+    let kind = g.word("stt.variant", "")
+    let plus = kind.ends_with("-plus")
+    let ask = if kind == "granite-speech-4.1-2b" { "transcribe the speech with proper punctuation and capitalization." } else { "can you transcribe the speech into a written format?" }
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    if plus {
+        before.append_move(ears.qwen.named(g, ["<|start_of_role|>", "system", "<|end_of_role|>"])?)
+        for k in ["Knowledge", " Cutoff", " Date:", " April", " ", "202", "4", ".\n", "Today", "'s", " Date:", " December", " ", "19", ",", " ", "202", "4", ".\n", "You are Granite", ",", " developed by", " IBM", ".", " You are a helpful", " AI assistant"] { before.append_move(ears.teller.pieces_of(g.pieces, k)) }
+        before.append_move(ears.qwen.named(g, ["<|end_of_text|>", "Ċ", "<|start_of_role|>", "user", "<|end_of_role|>"])?)
+        after.append_move(ears.teller.pieces_of(g.pieces, " $ask"))
+        after.append_move(ears.qwen.named(g, ["<|end_of_text|>", "Ċ", "<|start_of_role|>", "assistant", "<|end_of_role|>"])?)
+    } else {
+        for k in ["USER", ":", " "] { before.append_move(ears.teller.pieces_of(g.pieces, k)) }
+        for k in [ask, "\n", " ASSISTANT", ":"] { after.append_move(ears.teller.pieces_of(g.pieces, k)) }
+    }
+    Granite {
+        ear,
+        also,
+        asks,
+        part,
+        steps,
+        heads,
+        out: g.linear(b, "proj.linear", teller.d, d)?,
+        teller,
+        names: g.pieces.clone(),
+        before,
+        after,
+        end: g.setting("tokenizer.ggml.eos_token_id", 1, g.pieces.len() - 1)?,
+    }
+}

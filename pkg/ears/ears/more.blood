@@ -7,10 +7,13 @@ pub enum More {
     Sense(ears.sanm.Sense)
     Fun(ears.sanm.Fun)
     Med(ears.medasr.Med)
+    Live(ears.moonshine.Live)
+    Turbo(ears.granite.Turbo)
+    Granite(ears.granite.Granite)
 }
 
 /// Is the model of this name here?
-pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" || name == "sensevoice" || name == "funasr_nano" || name == "medasr" }
+pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" || name == "sensevoice" || name == "funasr_nano" || name == "medasr" || name == "moonshine_streaming" || name == "granite_speech5_ctc" || name == "granite_speech" }
 
 pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let name = g.word("general.architecture", "")
@@ -19,6 +22,9 @@ pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } f
     if name == "sensevoice" { return .Sense(ears.sanm.Sense.load(g, b)?) }
     if name == "funasr_nano" { return .Fun(ears.sanm.Fun.load(g, b)?) }
     if name == "medasr" { return .Med(ears.medasr.Med.load(g, b)?) }
+    if name == "moonshine_streaming" { return .Live(ears.moonshine.Live.load(g, b)?) }
+    if name == "granite_speech5_ctc" { return .Turbo(ears.granite.Turbo.load(g, b)?) }
+    if name == "granite_speech" { return .Granite(ears.granite.Granite.load(g, b)?) }
     fail ears.tensors.Wrong { why: "model file: $name is not a model known here" }
 }
 
@@ -30,5 +36,8 @@ pub fn More.hear(m: More, x: [f32], language: str) -> ears.whisper.Said needs { 
         .Sense(k) => k.hear(x, language)
         .Fun(k) => k.hear(x, language)
         .Med(k) => k.hear(x)
+        .Turbo(k) => ears.whisper.Said { text: k.hear(x), language: "" }
+        .Granite(k) => ears.whisper.Said { text: k.hear(x), language: "" }
+        .Live(k) => ears.whisper.Said { text: k.hear(x), language: "en" }
     }
 }
