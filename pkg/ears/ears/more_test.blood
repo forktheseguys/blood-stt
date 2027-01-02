@@ -1,0 +1,14 @@
+//! What the newer models write, and what their files call things.
+namespace ears.more_test
+
+test "who speaks and when are left out of the words" {
+    assert ears.listener.said("[0.48][S01] Hello there.[1.20][1.35][S02] Yes.[2.00]") == "Hello there. Yes."
+    assert ears.listener.said("a [note] stays") == "a [note] stays"
+}
+
+test "a file of CrispASR is read as the others, for Parakeet only" {
+    assert ears.gguf.usual("encoder.layers.3.attn.q.weight", true) == "enc.blocks.3.attn.linear_q.weight"
+    assert ears.gguf.usual("decoder.lstm.0.w_ih", true) == "pred.lstm.0.Wx.weight"
+    assert ears.gguf.usual("canary_ctc.blank_id", true) == "tokenizer.ggml.blank_token_id"
+    assert ears.gguf.usual("encoder.layers.3.attn.q.weight", false) == "encoder.layers.3.attn.q.weight"
+}

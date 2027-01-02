@@ -32,7 +32,7 @@ pub fn Model.set_beam(mut m: Model, beam: u64) {
 pub fn Model.has_beam(m: Model) -> bool { m.large.len() > 0 && m.large[0].has_beam() }
 
 /// Can it be given words to favour?
-pub fn Model.has_hotwords(m: Model) -> bool { m.large.len() > 0 && m.large[0].has_hotwords() }
+pub fn Model.has_hotwords(m: Model) -> bool { m.large.len() == 0 || m.large[0].has_hotwords() }
 
 /// Attaches a ternary language model: it chooses among the hypotheses of a beam (CTC models), and among the
 /// hearings of `voted` when most of them do not agree.
@@ -49,10 +49,13 @@ pub fn Model.words(mut m: Model, x: [f32], code: str) -> str needs { ears.card.C
     m.words_biased(x, code, [])?
 }
 
-/// The same, with opt-in hotword / phrase logit biasing (Parakeet and Cohere models).
+/// The same, with opt-in hotword / phrase logit biasing (TinyASR, Parakeet and Cohere models).
 pub fn Model.words_biased(mut m: Model, x: [f32], code: str, hotwords: [str]) -> str needs { ears.card.Cards, std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let l = m.told(code)?
-    if m.large.len() > 0 { m.large[0].words_biased(x, hotwords) } else { ears.whole.words(m.tiny[0], x, l, 4) }
+    if m.large.len() > 0 { m.large[0].words_biased(x, hotwords) } else {
+        let favour: Vec<ears.favour.Favour> = if hotwords.len() > 0 { [m.tiny[0].asr.favour(hotwords, l, ears.favour.LETTER)] } else { [] }
+        ears.whole.words(m.tiny[0], x, l, 4, favour)
+    }
 }
 
 /// The model is told the language `code`; gives TinyASR's number for it.
@@ -67,7 +70,7 @@ fn Model.told(mut m: Model, code: str) -> u64 fails { ears.tensors.Wrong } {
     l
 }
 
-fn Model.once(m: Model, x: [f32], l: u64) -> str needs { ears.card.Cards, std.tasks.Tasks } { if m.large.len() > 0 { m.large[0].words(x) } else { ears.whole.words(m.tiny[0], x, l, 4) } }
+fn Model.once(m: Model, x: [f32], l: u64) -> str needs { ears.card.Cards, std.tasks.Tasks } { if m.large.len() > 0 { m.large[0].words(x) } else { ears.whole.words(m.tiny[0], x, l, 4, []) } }
 
 /// The same, heard once for each of `offsets`: so many samples of silence put before `x`, so that the frames fall
 /// elsewhere. The words most of the hearings agree on, or those nearest to the others.
@@ -105,7 +108,7 @@ pub fn Model.lines(mut m: Model, x: [f32], code: str, chances: [f32]) -> Vec<Lin
         return numbered(move ears.talk.by_pieces(chances, { ps => m.large[0].each(x, ps) }))
     }
     let .Some(l) = ears.voice.language_of(m.tiny[0], code) else { fail ears.tensors.Wrong { why: if code == "" { "this model must be told the language" } else { "no \"$code\" in this file" } } }
-    numbered(move ears.talk.by_words(ears.whole.timed(m.tiny[0], x, l, 4), LATE, chances, { ws => ears.whole.written(ws, m.tiny[0].asr.langs[l]) }))
+    numbered(move ears.talk.by_words(ears.whole.timed(m.tiny[0], x, l, 4, []), LATE, chances, { ws => ears.whole.written(ws, m.tiny[0].asr.langs[l]) }))
 }
 /// How long after its sound TinyASR says a word is (seconds), measured on conversations.
 const LATE: f64 = 0.2

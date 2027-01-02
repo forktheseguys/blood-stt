@@ -1,0 +1,200 @@
+//! MedASR (Google), for what doctors dictate in English, written from its published architecture: a Conformer whose
+//! rows are turned by their place, then a choice of a piece for each row, one every 40 ms.
+namespace ears.medasr
+
+const HOP: u64 = 160
+
+pub struct Med {
+    waves: ears.linear.Packed,
+    bands: ears.linear.Packed,
+    first: ears.linear.Linear,
+    convs: Vec<ears.linear.Linear>,
+    sees: u64,
+    second: ears.linear.Linear,
+    layers: Vec<Layer>,
+    last: ears.teller.Level,
+    ctc: ears.linear.Linear,
+    heads: u64,
+    turn: ears.teller.Turn,
+    /// How much of the rows and of what a step makes of them goes on: for the steps of each row, then the convolution.
+    keep: (f32, f32),
+    near: (f32, f32),
+    blank: u64,
+    names: Vec<str>,
+}
+
+struct Forward { norm: ears.teller.Level, up: ears.linear.Linear, down: ears.linear.Linear }
+
+struct Layer {
+    first: Forward,
+    norm: ears.teller.Level,
+    qkv: ears.linear.Linear,
+    out: ears.linear.Linear,
+    conv: Conv,
+    second: Forward,
+    last: ears.teller.Level,
+}
+
+struct Conv { norm: ears.teller.Level, up: ears.linear.Linear, w: Vec<f32>, grow: Vec<f32>, add: Vec<f32>, down: ears.linear.Linear }
+
+struct Found { layer: Vec<Layer>, wrong: str }
+
+/// x = keep.0 x + keep.1 y
+fn mix(mut x: [f32], y: [f32], keep: (f32, f32)) {
+    ears.num.scale(mut x, keep.0)
+    ears.num.axpy1(mut x, keep.1, y)
+}
+
+fn Forward.add_to(s: Forward, mut x: [f32], t: u64, keep: (f32, f32)) needs { std.tasks.Tasks } {
+    let d = s.up.k()
+    let b = ears.par.block(t, 2 * t * d * s.up.n())
+    std.tasks.par_for_chunks_mut(mut x, b * d, { _: u64, mut o: [f32] => {
+        let r = o.len() / d
+        let y = o.to_vec()
+        s.norm.run(mut y)
+        let z = s.up.here(y, r)
+        ears.num.silu(mut z)
+        mix(mut o, s.down.here(z, r), keep)
+    } })
+}
+
+fn Conv.add_to(s: Conv, mut x: [f32], t: u64, keep: (f32, f32)) needs { std.tasks.Tasks } {
+    let d = s.down.n()
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let both = s.up.apply(y, t)
+    let z = ears.parts.cut(both, 2 * d, 0, d)
+    let gate = ears.parts.cut(both, 2 * d, d, 2 * d)
+    ears.num.sigmoids(mut gate)
+    ears.num.times(mut z, gate)
+    // a frame more after its own than before when they are an even number
+    let y = ears.parts.along(z, t, d, s.w, [], (s.w.len() / d - 1) / 2)
+    for i in 0..t {
+        ears.num.times(mut y[i * d..(i + 1) * d], s.grow)
+        ears.num.add(mut y[i * d..(i + 1) * d], s.add)
+    }
+    ears.num.silu(mut y)
+    mix(mut x, s.down.apply(y, t), keep)
+}
+
+fn Layer.run(s: Layer, mut x: [f32], t: u64, m: Med, by: [f32]) needs { std.tasks.Tasks } {
+    s.first.add_to(mut x, t, m.keep)
+    let d = s.out.n()
+    let e = d / m.heads
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let all = s.qkv.apply(y, t)
+    let q = ears.parts.cut(all, 3 * d, 0, d)
+    let k = ears.parts.cut(all, 3 * d, d, 2 * d)
+    for i in 0..t {
+        m.turn.run(mut q[i * d..(i + 1) * d], e, by[i * e..(i + 1) * e])
+        m.turn.run(mut k[i * d..(i + 1) * d], e, by[i * e..(i + 1) * e])
+    }
+    ears.num.add(mut x, s.out.apply(ears.parts.look(q, k, ears.parts.cut(all, 3 * d, 2 * d, 3 * d), t, t, m.heads, []), t))
+    s.conv.add_to(mut x, t, m.near)
+    s.second.add_to(mut x, t, m.keep)
+    s.last.run(mut x)
+}
+
+/// What is said in `x` (16 kHz, 30 s at most), in English.
+pub fn Med.hear(m: Med, x: [f32]) -> ears.whisper.Said needs { std.tasks.Tasks } {
+    let none = ears.whisper.Said { text: "", language: "en" }
+    if x.len() < m.waves.k { return none }
+    let (bands, t) = ears.parts.heard(x, m.waves, m.bands, m.waves.k, HOP, 0.00001)
+    let y = m.first.apply(bands, t)
+    ears.fast.relu(mut y)
+    for c in m.convs {
+        if t < m.sees { return none }
+        let to = (t - m.sees) / 2 + 1
+        let see = ears.parts.see(y, t, c.k() / m.sees, m.sees, 0, 2, to)
+        y = c.apply(see, to)
+        ears.fast.relu(mut y)
+        t = to
+    }
+    let z = m.second.apply(y, t)
+    let by = ears.fast.turns(0, t, m.turn.part, m.turn.base)
+    for l in m.layers { l.run(mut z, t, m, by) }
+    m.last.run(mut z)
+    let said: Vec<u64> = []
+    for k in ears.fast.ctc_greedy_of(m.ctc.apply(z, t), t, m.ctc.n(), m.blank) { said.push(k.id.to_u64()) }
+    ears.whisper.Said { text: ears.teller.words_of(m.names, said), language: "en" }
+}
+
+fn Forward.load(g: ears.gguf.Gguf, b: [u8], k: str, n: str, d: u64, wide: u64, least: f32) -> Forward fails { ears.tensors.Wrong } {
+    Forward { norm: ears.teller.Level.load(g, b, "$k.norm_ff$n", d, least, true)?, up: g.linear(b, "$k.ff${n}_up", wide, d)?, down: g.linear(b, "$k.ff${n}_down", d, wide)? }
+}
+
+fn Layer.load(g: ears.gguf.Gguf, b: [u8], k: str, d: u64, wide: u64, sees: u64, least: f32) -> Layer fails { ears.tensors.Wrong } {
+    let w = g.vec(b, "$k.conv_bn.weight", d)?
+    let add = g.vec(b, "$k.conv_bn.bias", d)?
+    let mean = g.vec(b, "$k.conv_bn.running_mean", d)?
+    let spread = g.vec(b, "$k.conv_bn.running_var", d)?
+    let grow = Vec.with_capacity<f32>(d)
+    for i in 0..d {
+        grow.push(w[i] / (spread[i] + 0.00001).sqrt())
+        add[i] -= mean[i] * grow[i]
+    }
+    Layer {
+        first: Forward.load(g, b, k, "1", d, wide, least)?,
+        norm: ears.teller.Level.load(g, b, "$k.norm_attn", d, least, true)?,
+        qkv: g.linears(b, ["$k.attn_q", "$k.attn_k", "$k.attn_v"], d, d)?,
+        out: g.linear(b, "$k.attn_o", d, d)?,
+        conv: Conv {
+            norm: ears.teller.Level.load(g, b, "$k.norm_conv", d, least, true)?,
+            up: g.linear(b, "$k.conv_pointwise1", 2 * d, d)?,
+            w: ears.num.transpose(g.vec(b, "$k.conv_depthwise.weight", d * sees)?, d, sees),
+            grow,
+            add,
+            down: g.linear(b, "$k.conv_pointwise2", d, d)?,
+        },
+        second: Forward.load(g, b, k, "2", d, wide, least)?,
+        last: ears.teller.Level.load(g, b, "$k.norm_post", d, least, true)?,
+    }
+}
+
+fn found(g: ears.gguf.Gguf, b: [u8], k: str, d: u64, wide: u64, sees: u64, least: f32) -> Found {
+    let x = Layer.load(g, b, k, d, wide, sees, least) catch { e => return Found { layer: Vec.new(), wrong: e.why } }
+    Found { layer: [x], wrong: "" }
+}
+
+pub fn Med.load(g: ears.gguf.Gguf, b: [u8]) -> Med needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let s = "stt.medasr.encoder"
+    let d = g.setting("$s.hidden", 32, 4096)?
+    let wide = g.setting("$s.intermediate", 32, 16384)?
+    let heads = g.setting("$s.n_heads", 1, 64)?
+    let sees = g.setting("$s.conv_kernel", 1, 63)?
+    let size = g.setting("$s.sub_kernel", 1, 31)?
+    let ch = g.setting("$s.sub_channels", 8, 4096)?
+    let bins = g.setting("stt.frontend.num_mels", 8, 512)?
+    let win = g.setting("stt.frontend.win_length", 64, 512)?
+    if d % 32 != 0 || d % heads != 0 || g.setting("$s.sub_stride", 2, 2)? != 2 || g.setting("$s.sub_n_layers", 2, 2)? != 2 || g.setting("$s.n_kv_heads", heads, heads)? != heads || g.setting("stt.frontend.hop_length", HOP, HOP)? != HOP { fail ears.tensors.shape() }
+    let least = g.number("$s.layer_norm_eps", 0.000001).to_f32()
+    let which: Vec<u64> = []
+    for l in 0..g.setting("$s.n_layers", 1, 128)? { which.push(l) }
+    let read = std.tasks.par_map_dynamic(which, 1) { l => found(g, b, "enc.blocks.$l", d, wide, sees, least) }
+    let layers: Vec<Layer> = []
+    for i in 0..read.len() {
+        if read[i].wrong != "" { fail ears.tensors.Wrong { why: read[i].wrong.clone() } }
+        layers.append_move(std.mem.take(mut read[i].layer))
+    }
+    let all = g.setting("stt.medasr.ctc.vocab_size", 2, 1 << 20)?
+    if g.pieces.len() < all { fail ears.tensors.shape() }
+    let e = d / heads
+    Med {
+        waves: ears.parts.waves(g.vec(b, "frontend.window", win)?, 512),
+        bands: ears.linear.Packed.from_rows(ears.num.transpose(g.vec(b, "frontend.mel_filterbank", bins * 257)?, 257, bins), bins, 257),
+        first: g.linear(b, "enc.subsampling.dense_0", d, bins)?,
+        convs: [g.linear(b, "enc.subsampling.conv_0", d, d * size)?, g.linear(b, "enc.subsampling.conv_1", ch, d * size)?],
+        sees: size,
+        second: g.linear(b, "enc.subsampling.dense_1", d, ch)?,
+        layers,
+        last: ears.teller.Level.load(g, b, "enc.out_norm", d, least, true)?,
+        ctc: g.linear(b, "ctc.proj", all, d)?,
+        heads,
+        turn: ears.teller.Turn { part: e, base: g.number("$s.rope_theta", 10000.0), pairs: false },
+        keep: (g.number("$s.ff_residual_w0", 1.5).to_f32(), g.number("$s.ff_residual_w1", 0.5).to_f32()),
+        near: (g.number("$s.conv_residual_w0", 2.0).to_f32(), g.number("$s.conv_residual_w1", 1.0).to_f32()),
+        blank: g.setting("stt.medasr.ctc.blank_id", 0, all - 1)?,
+        names: g.pieces.clone(),
+    }
+}

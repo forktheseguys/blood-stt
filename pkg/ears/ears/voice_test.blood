@@ -42,3 +42,151 @@ test "agree looks past marks and capitals" {
     assert ears.voice.agree(["take two tablets", "Take two tablets."])
     assert !ears.voice.agree(["take two tablets", "take to tablets"])
 }
+
+fn push_u16(mut b: Vec<u8>, v: u64) {
+    b.push((v & 255).to_u8())
+    b.push(((v >> 8) & 255).to_u8())
+}
+
+fn push_u32(mut b: Vec<u8>, v: u64) {
+    for s in [0u64, 8, 16, 24] { b.push(((v >> s) & 255).to_u8()) }
+}
+
+fn push_tag(mut b: Vec<u8>, s: str) {
+    for c in std.bytes.of_str(s) { b.push(c) }
+}
+
+fn wav_of(fmt: u64, ch: u64, rate: u64, bits: u64, data: [u8]) -> Vec<u8> {
+    let align = ch * (bits / 8)
+    let out = Vec.new<u8>()
+    push_tag(mut out, "RIFF")
+    push_u32(mut out, 36 + data.len())
+    push_tag(mut out, "WAVE")
+    push_tag(mut out, "fmt ")
+    push_u32(mut out, 16)
+    push_u16(mut out, fmt)
+    push_u16(mut out, ch)
+    push_u32(mut out, rate)
+    push_u32(mut out, rate * align)
+    push_u16(mut out, align)
+    push_u16(mut out, bits)
+    push_tag(mut out, "data")
+    push_u32(mut out, data.len())
+    for x in data { out.push(x) }
+    out
+}
+
+fn wav_ok(b: [u8]) -> bool {
+    try { let _ = ears.voice.decode_wav(b)?; true } catch { _ => false }
+}
+
+test "decode_wav handles 8, 16, 24, 32-bit PCM and IEEE float32" {
+    // 16-bit mono 16 kHz fast path: [0, 16384, -16384] -> [0.0, 0.5, -0.5]
+    let d16: Vec<u8> = []
+    push_u16(mut d16, 0)
+    push_u16(mut d16, 16384)
+    push_u16(mut d16, 65536 - 16384)
+    let y16 = ears.voice.decode_wav(wav_of(1, 1, 16000, 16, d16)) catch { _ => Vec.new() }
+    assert y16.len() == 3
+    assert y16[0] == 0.0f32 && (y16[1] - 0.5f32).abs() < 0.0001f32 && (y16[2] + 0.5f32).abs() < 0.0001f32
+
+    // 8-bit unsigned PCM: [128, 192, 64] -> [0.0, 0.5, -0.5]
+    let y8 = ears.voice.decode_wav(wav_of(1, 1, 16000, 8, [128u8, 192, 64])) catch { _ => Vec.new() }
+    assert y8.len() == 3 && y8[0] == 0.0f32 && (y8[1] - 0.5f32).abs() < 0.001f32 && (y8[2] + 0.5f32).abs() < 0.001f32
+
+    // 24-bit signed PCM: +0.5 = 0x400000, -0.5 = 0xC00000
+    let y24 = ears.voice.decode_wav(wav_of(1, 1, 16000, 24, [0u8, 0, 0x40, 0, 0, 0xC0])) catch { _ => Vec.new() }
+    assert y24.len() == 2 && (y24[0] - 0.5f32).abs() < 0.0001f32 && (y24[1] + 0.5f32).abs() < 0.0001f32
+
+    // 32-bit signed PCM: +0.5 = 0x40000000, -0.5 = 0xC0000000
+    let y32 = ears.voice.decode_wav(wav_of(1, 1, 16000, 32, [0u8, 0, 0, 0x40, 0, 0, 0, 0xC0])) catch { _ => Vec.new() }
+    assert y32.len() == 2 && (y32[0] - 0.5f32).abs() < 0.0001f32 && (y32[1] + 0.5f32).abs() < 0.0001f32
+
+    // 32-bit IEEE float including NaN (sanitized to 0.0)
+    let df: Vec<u8> = []
+    push_u32(mut df, std.f32.to_bits(0.25f32).to_u64())
+    push_u32(mut df, std.f32.to_bits(-0.75f32).to_u64())
+    push_u32(mut df, 0x7FC00000)
+    let yf = ears.voice.decode_wav(wav_of(3, 1, 16000, 32, df)) catch { _ => Vec.new() }
+    assert yf.len() == 3 && (yf[0] - 0.25f32).abs() < 0.0001f32 && (yf[1] + 0.75f32).abs() < 0.0001f32 && yf[2] == 0.0f32
+}
+
+test "decode_wav downmixes stereo, handles odd chunks, data-before-fmt and WAVE_FORMAT_EXTENSIBLE" {
+    // Stereo 16 kHz: L=+0.5, R=-0.1 -> mono avg +0.2
+    let ds: Vec<u8> = []
+    push_u16(mut ds, 16384)
+    push_u16(mut ds, 65536 - 3277)
+    let ys = ears.voice.decode_wav(wav_of(1, 2, 16000, 16, ds)) catch { _ => Vec.new() }
+    assert ys.len() == 1 && (ys[0] - 0.2f32).abs() < 0.001f32
+
+    // Odd-sized JUNK chunk + data appearing before fmt
+    let b = Vec.new<u8>()
+    push_tag(mut b, "RIFF")
+    push_u32(mut b, 0)
+    push_tag(mut b, "WAVE")
+    push_tag(mut b, "JUNK")
+    push_u32(mut b, 3)
+    b.push(1u8); b.push(2u8); b.push(3u8); b.push(0u8) // 1 pad byte
+    push_tag(mut b, "data")
+    push_u32(mut b, 2)
+    push_u16(mut b, 16384)
+    push_tag(mut b, "fmt ")
+    push_u32(mut b, 16)
+    push_u16(mut b, 1); push_u16(mut b, 1); push_u32(mut b, 16000); push_u32(mut b, 32000); push_u16(mut b, 2); push_u16(mut b, 16)
+    let yj = ears.voice.decode_wav(b) catch { _ => Vec.new() }
+    assert yj.len() == 1 && (yj[0] - 0.5f32).abs() < 0.0001f32
+
+    // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with PCM SubFormat GUID
+    let ext = Vec.new<u8>()
+    push_tag(mut ext, "RIFF"); push_u32(mut ext, 62); push_tag(mut ext, "WAVE")
+    push_tag(mut ext, "fmt "); push_u32(mut ext, 40)
+    push_u16(mut ext, 0xFFFE); push_u16(mut ext, 1); push_u32(mut ext, 16000); push_u32(mut ext, 32000); push_u16(mut ext, 2); push_u16(mut ext, 16)
+    push_u16(mut ext, 22); push_u16(mut ext, 16); push_u32(mut ext, 4)
+    push_u16(mut ext, 1) // SubFormat = PCM
+    for x in [0x00u8, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71] { ext.push(x) }
+    push_tag(mut ext, "data"); push_u32(mut ext, 2); push_u16(mut ext, 16384)
+    let ye = ears.voice.decode_wav(ext) catch { _ => Vec.new() }
+    assert ye.len() == 1 && (ye[0] - 0.5f32).abs() < 0.0001f32
+}
+
+test "resample preserves in-band sine and suppresses above-Nyquist aliasing" {
+    // 48 kHz -> 16 kHz (3x downsample): 1 kHz sine preserved, 12 kHz (> 8 kHz Nyquist) rejected
+    let n48: u64 = 4800
+    let s1k = Vec.with_capacity<f32>(n48)
+    let s12k = Vec.with_capacity<f32>(n48)
+    for i in 0..n48 {
+        let t = i.to_f64() / 48000.0
+        s1k.push((2.0 * std.f64.PI * 1000.0 * t).sin().to_f32())
+        s12k.push((2.0 * std.f64.PI * 12000.0 * t).sin().to_f32())
+    }
+    let y1k = ears.voice.resample(s1k, 48000, 16000)
+    let y12k = ears.voice.resample(s12k, 48000, 16000)
+    assert y1k.len() == 1600 && y12k.len() == 1600
+    let max_err: f64 = 0.0
+    let alias_peak: f64 = 0.0
+    // Skip 32 boundary samples on each end
+    for i in 32u64..1568 {
+        let want = (2.0 * std.f64.PI * 1000.0 * i.to_f64() / 16000.0).sin()
+        let e = (y1k[i].to_f64() - want).abs()
+        if e > max_err { max_err = e }
+        let a = y12k[i].to_f64().abs()
+        if a > alias_peak { alias_peak = a }
+    }
+    assert max_err < 0.01
+    assert alias_peak < 0.01
+
+    // 8 kHz -> 16 kHz upsample preserves DC and doubles length
+    let dc8 = Vec.filled<f32>(800, 0.4f32)
+    let dc16 = ears.voice.resample(dc8, 8000, 16000)
+    assert dc16.len() == 1600
+    assert (dc16[800] - 0.4f32).abs() < 0.0001f32
+}
+
+test "decode_wav rejects invalid headers and high-byte u16 spoofing" {
+    assert !wav_ok([0u8; 4])
+    assert !wav_ok(wav_of(257, 1, 16000, 16, [0u8, 0]))   // low byte == 1, high byte != 0
+    assert !wav_ok(wav_of(1, 1, 16000, 272, [0u8, 0]))   // low byte == 16, high byte != 0
+    assert !wav_ok(wav_of(1, 0, 16000, 16, [0u8, 0]))    // 0 channels
+    assert !wav_ok(wav_of(1, 1, 0, 16, [0u8, 0]))        // 0 Hz
+    assert !wav_ok(wav_of(6, 1, 16000, 8, [0u8, 0]))     // unsupported A-law
+}

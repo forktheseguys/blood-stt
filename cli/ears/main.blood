@@ -412,7 +412,7 @@ fn files(a: [str], done: u64) -> Option<u64> needs { ears.card.Cards, std.sys.Fs
         }
         // rather than do as if they were not there
         if hotwords.len() > 0 {
-            if !m.has_hotwords() { fail ears.tensors.Wrong { why: "hotwords= is for the Parakeet and Cohere models" } }
+            if !m.has_hotwords() { fail ears.tensors.Wrong { why: "hotwords= is for TinyASR and the Parakeet and Cohere models" } }
             if beam > 1 || offsets.len() > 1 || who.len() > 0 { fail ears.tensors.Wrong { why: "hotwords= does not go with beam=, offsets= or who=" } }
         }
         if lm.len() > 0 {

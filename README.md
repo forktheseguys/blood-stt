@@ -13,6 +13,7 @@
   <a href="#use-it"><img alt="Written in Blood" src="https://img.shields.io/badge/written%20in-Blood-B8123A?style=flat-square&labelColor=121214"></a>
   <a href="#five-engines"><img alt="Engines: 5" src="https://img.shields.io/badge/engines-5-B8123A?style=flat-square&labelColor=121214"></a>
   <a href="#use-it"><img alt="Connection: none" src="https://img.shields.io/badge/connection-none-B8123A?style=flat-square&labelColor=121214"></a>
+  <a href="https://ngmisl.github.io/awesome-blood/"><img alt="Listed on Awesome Blood" src="https://img.shields.io/badge/listed%20on-Awesome%20Blood-B8123A?style=flat-square&labelColor=121214"></a>
 </p>
 
 <p align="center">
@@ -44,6 +45,8 @@
     <td width="50%" valign="top"><strong>One file each</strong><br />A model is one file that you choose and download. blood-stt tells what it is by itself, and any program can open it the same way.</td>
   </tr>
 </table>
+
+Many more models run on the processor: Voxtral, Qwen3-ASR, GigaAM, Moonshine, Granite Speech, SenseVoice, Nemotron and others. [The whole list](MODELS.md).
 
 <a id="next-to-the-original"></a>
 
@@ -326,7 +329,7 @@ for f in silero_vad.onnx.gz tinylid.bin.gz fr-de.tzf.gz; do
 done
 ```
 
-Write down a file (WAV, one channel, 16 bits, 16 kHz):
+Write down a file (WAV of 8, 16, 24 or 32 bits, at any rate and with any number of channels):
 
 ```sh
 out/blood-stt file fr-de.tzf.gz silero_vad.onnx.gz language=fr voice.wav
@@ -344,13 +347,14 @@ out/blood-stt file parakeet-tdt-0.6b-v3-Q4_K_M.gguf silero_vad.onnx.gz voice.wav
 - `beam=8` keeps the eight likeliest texts as it goes, rather than the likeliest piece each time.
 - `lm=miskal-en-lm.tlm lm_spm=spm-en-1024-v1.model` has a small language model choose among them, 2 MB, made of -1, 0 and 1 (`TLM1` and `TLM2` files, such as those of [miskal-en](https://huggingface.co/freyavoice/miskal-en)). `lm_weight=0.25` and `lm_bonus=0.5` set how much it weighs, and how much a word more is worth. With `offsets=`, and any engine, it settles what the hearings do not agree on.
 
-`hotwords=Fauchelevent,Shahrazad` favours names and words you expect, with Parakeet and Cohere Transcribe. It is by [Adon Metcalfe](https://github.com/adonm). Keep to those that may well be said: a long list costs a few words elsewhere.
+`hotwords=Fauchelevent,Shahrazad` favours names and words you expect, with TinyASR, Parakeet and Cohere Transcribe. It is by [Adon Metcalfe](https://github.com/adonm). Keep to those that may well be said: a long list costs a few words elsewhere.
 
 | Engine | Files it reads | Where they are |
 | --- | --- | --- |
 | TinyASR | `.tzf`, `.tzf.gz` | [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models) |
 | Cohere Transcribe, Parakeet, Canary | `.gguf` | [handy-computer](https://huggingface.co/handy-computer) |
 | Whisper | `.gguf`, and `.bin` of whisper.cpp | [handy-computer](https://huggingface.co/handy-computer), [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp) |
+| The others | `.gguf` | [MODELS.md](MODELS.md) |
 
 ### In your app
 

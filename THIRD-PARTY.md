@@ -45,11 +45,15 @@ made public:
   [transcribe.blood](https://github.com/chocochu/transcribe.blood), by chocochu, MIT. None of its code is here.
 - **Telling people apart** (`ears/who.blood`): NVIDIA's Nemotron 3 Diarization, from its page and from the code published in
   [transformers](https://github.com/huggingface/transformers) (Apache-2.0).
+- **The other models** (`ears/more.blood` and the files it names: `gigaam`, `moonshine`, `qwen`, `sanm`, `medasr`,
+  `granite`, `listener`, `teller`, and parts of `canary`): what each is made of, and how its GGUF file says it, were read in
+  [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT), and the words compared with its own.
+  The way CrispASR's files name the parts of Parakeet was read in the files.
 - **Cohere's design**, in the code Cohere and Hugging Face published in
   [transformers](https://github.com/huggingface/transformers) (Apache-2.0).
 
 ggml and whisper.cpp are Copyright (c) 2023-2026 The ggml authors, Whisper is Copyright (c) 2022 OpenAI, Vein is
-Copyright (c) 2026 Aiden Kim, all under the MIT License, whose text is the one below.
+Copyright (c) 2026 Aiden Kim, transcribe.cpp is Copyright (c) 2026 The transcribe.cpp authors, all under the MIT License, whose text is the one below.
 
 ## Blood
 
@@ -92,6 +96,7 @@ They are **not** in this repository, nor in the program. They are read from wher
 | [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) | NVIDIA | OpenMDW-1.1 |
 | Cohere Transcribe 2 Nano | Cohere, GGUF file by handy-computer | Apache-2.0 |
 | Parakeet Ultra | Moondream, GGUF file by handy-computer | CC BY 4.0 |
+| All the other models | Listed with their makers in [MODELS.md](MODELS.md) | Each its own, in the same list |
 | Whisper | OpenAI, GGUF files by handy-computer | MIT for large-v3-turbo, Apache-2.0 for the others, as their pages say |
 
 Their authors say that the recognizers learned mostly from [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (CC BY 3.0),

@@ -345,13 +345,15 @@ struct Pen {
     dress: Option<At>,
     /// Cohere brings the encoder's rows to its own size.
     bridge: Option<(At, Linear)>,
+    /// Unicode characters (UTF-8 non-continuation bytes) begun by each piece, for Whisper's repeat guard.
+    widths: Vec<u8>,
 }
 
 /// A layer where every row looks at every row, wherever they are.
 @derive(Copy)
 struct Plain { attn: At, q: Linear, k: Linear, v: Linear, out: Linear, norm: At, up: Linear, down: Linear }
 
-/// Voices written at a time, steps told at once, and pieces a voice can write (`Pen.room`): Whisper, the others.
+/// Voices written at a time, steps told at once, and the most pieces a voice can write (`Pen.room`).
 const VOICES: u64 = 24
 /// The most of them the kernels have room for.
 const MOST_VOICES: u64 = 64
@@ -362,7 +364,6 @@ const AHEAD: u64 = 2
 const PAPERS: u64 = AHEAD + 1
 /// The numbers a turn takes: its rows, then what they chose.
 const PAPER: u64 = (ROW + STEPS_AT_ONCE) * MOST_VOICES
-const ROOM: u64 = 256
 const MORE_ROOM: u64 = 512
 /// The most rows of an encoder that are turned by their place.
 const PLACES: u64 = 1024
@@ -556,7 +557,8 @@ fn Reading.pen(mut r: Reading, g: ears.gguf.Gguf, b: [u8], d: u64) -> Pen fails 
         })
     }
     let all = g.setting("$s.vocab_size", 1000, 1 << 20)?
-    let after = g.setting("$s.max_target_positions", ROOM, 4096)?
+    let after = g.setting("$s.max_target_positions", 16, 4096)?
+    let room = std.num.min(MORE_ROOM, after)
     let end = g.setting("tokenizer.ggml.eos_token_id", 1, all - 1)?
     let less = Vec.filled<f32>(3 * all, 0.0)
     for w in 0u64..2 {
@@ -567,7 +569,7 @@ fn Reading.pen(mut r: Reading, g: ears.gguf.Gguf, b: [u8], d: u64) -> Pen fails 
     let tongues = ears.whisper.tongues(g, end + 2, all)
     for k in 0..all { if k < end + 2 || k >= end + 2 + tongues { less[2 * all + k] = NEVER } }
     let pieces = r.linear(g, b, "dec.token_embd", all, d)?
-    Pen { layers, last: r.norm(g, b, "dec.final_norm", d)?, pieces, head: pieces, places: r.keep(g.vec(b, "dec.pos_emb.weight", after * d)?), less: r.keep(less), d, heads, few: heads, wide, room: ROOM, sized: false, turns: NOWHERE, bend: BENT, dress: .None, bridge: .None }
+    Pen { layers, last: r.norm(g, b, "dec.final_norm", d)?, pieces, head: pieces, places: r.keep(g.vec(b, "dec.pos_emb.weight", after * d)?), less: r.keep(less), d, heads, few: heads, wide, room, sized: false, turns: NOWHERE, bend: BENT, dress: .None, bridge: .None, widths: ears.whisper.piece_chars(g.pieces) }
 }
 
 /// Canary's.
@@ -619,6 +621,7 @@ fn Reading.pen_canary(mut r: Reading, g: ears.gguf.Gguf, b: [u8], d: u64) -> Pen
         bend: CUT,
         dress: .Some(r.norm(g, b, "dec.embed.norm", d)?),
         bridge: .None,
+        widths: Vec.new(),
     }
 }
 
@@ -675,6 +678,7 @@ fn Reading.pen_cohere(mut r: Reading, g: ears.gguf.Gguf, b: [u8], from: u64) -> 
         bend: BENT,
         dress: .None,
         bridge: .Some((r.size(g, b, "enc.final_norm", from)?, r.linear(g, b, "enc_dec_proj", d, from)?)),
+        widths: Vec.new(),
     }
 }
 
@@ -1252,6 +1256,12 @@ struct Turn { commands: u64, paper: u64, rows: Vec<(u64, u64)>, how: Vec<u32> }
 
 fn turns_go(these: [Turn]) needs { Metal } { for t in these { Metal.tell(t.commands, Metal.sel(c"release")) } }
 
+/// Is the card still to write for voice `h`, as it hears this sound?
+fn waits(given: [Turn], h: u64, sound: u64) -> bool {
+    for t in given { for r in t.rows { if r.0 == h && r.1 == sound { return true } } }
+    false
+}
+
 /// A voice being written: which sound and its rows, how many pieces the card was told of, the last one or where it is
 /// in the turn before, and those it will be told.
 struct Hand { sound: u64, rows: u64, at: u64, piece: u32, told: Vec<u32>, wrote: ears.card.Wrote, busy: bool, favour: Vec<ears.bias.State> }
@@ -1333,7 +1343,7 @@ fn MetalCard.write(m: MetalCard, bands: ([f32], u64) -> Vec<f32>, x: [f32], mut 
         let how: Vec<u32> = []
         let choose = Vec.filled<bool>(STEPS_AT_ONCE, false)
         for h in 0..voices {
-            if !hands[h].busy { continue }
+            if !hands[h].busy || hands[h].at + steps > p.room { continue }
             for v in [u(h), u(hands[h].at), u(hands[h].rows), hands[h].piece] { told.push(v) }
             for s in 0u64..12 {
                 let k = if s < hands[h].told.len() { hands[h].told[s] } else { CHOOSE }
@@ -1365,7 +1375,9 @@ fn MetalCard.write(m: MetalCard, bands: ([f32], u64) -> Vec<f32>, x: [f32], mut 
             if given.len() < ahead { continue }
         }
         // what the card still does is for voices that had ended
-        if many == 0 { turns_go(given); break }
+        let going = false
+        for h in hands { if h.busy { going = true } }
+        if !going { turns_go(given); break }
         let done = given.remove(0) catch { _ => break }
         defer Metal.tell(done.commands, release)
         Metal.tell(done.commands, Metal.sel(c"waitUntilCompleted"))
@@ -1391,9 +1403,11 @@ fn MetalCard.write(m: MetalCard, bands: ([f32], u64) -> Vec<f32>, x: [f32], mut 
                 if how == TONGUE { hands[h].wrote.tongue = k.to_u64(); continue }
                 if k.to_u64() == ask.end { hands[h].busy = false; break }
                 hands[h].wrote.said.push(k.to_u64())
-                if !ask.once && ears.writer.again(hands[h].wrote.said) { hands[h].wrote.again = true; hands[h].busy = false; break }
+                if !ask.once && (ears.writer.again_measured(hands[h].wrote.said, p.widths) || ears.writer.looping(hands[h].wrote.said)) { hands[h].wrote.again = true; hands[h].busy = false; break }
                 if hands[h].wrote.said.len() >= ask.most || ears.writer.looping(hands[h].wrote.said) { hands[h].busy = false; break }
             }
+            // it has no room for more, and all it was told is read
+            if hands[h].busy && hands[h].at + steps > p.room && !waits(given, h, sound) { hands[h].busy = false }
             if !hands[h].busy { out[hands[h].sound] = std.mem.take(mut hands[h].wrote) }
         }
     }

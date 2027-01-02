@@ -55,7 +55,7 @@ fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tas
         let times = Vec.new<u64>()
         for _ in 0..5 {
             let t = std.sys.Clock.now()
-            let _ = ears.whole.words(m, x, lang, 1)
+            let _ = ears.whole.words(m, x, lang, 1, [])
             times.push(std.sys.Clock.now() - t)
         }
         times.sort()

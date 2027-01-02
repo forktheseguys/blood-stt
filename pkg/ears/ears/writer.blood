@@ -179,6 +179,9 @@ fn turns(said: [u64]) -> u64 {
     0
 }
 
+/// The fewest Unicode characters a repeated span must cover when piece widths are known.
+const AGAIN_CHARS: u64 = 24
+
 /// Were the last 8 pieces already said, one after the other as now?
 pub fn again(said: [u64]) -> bool {
     let n = said.len()
@@ -186,6 +189,28 @@ pub fn again(said: [u64]) -> bool {
     for from in 0..n - 15 {
         let same = true
         for i in 0u64..8 { if said[from + i] != said[n - 8 + i] { same = false; break } }
+        if same { return true }
+    }
+    false
+}
+
+/// Like `again`, but requires the repeated span to cover at least 8 pieces and `AGAIN_CHARS`
+/// Unicode characters (`widths[id]`: UTF-8 non-continuation bytes in piece `id`), so scripts
+/// where one character spans 2-3 byte tokens do not trigger on a short repeated word.
+pub fn again_measured(said: [u64], widths: [u8]) -> bool {
+    if widths.len() == 0 { return again(said) }
+    let n = said.len()
+    let need: u64 = 0
+    let chars: u64 = 0
+    while need < n && (need < 8 || chars < AGAIN_CHARS) {
+        let id = said[n - 1 - need]
+        chars += if id < widths.len() { widths[id].to_u64() } else { 1 }
+        need += 1
+    }
+    if need < 8 || chars < AGAIN_CHARS || n < 2 * need { return false }
+    for from in 0..n - 2 * need + 1 {
+        let same = true
+        for i in 0..need { if said[from + i] != said[n - need + i] { same = false; break } }
         if same { return true }
     }
     false
@@ -232,7 +257,8 @@ fn found(g: ears.gguf.Gguf, b: [u8], k: str, n: Names, d: u64, wide: u64, relu: 
 /// Layers `k`.0, `k`.1 and so on, whose settings start with `s`.
 pub fn blocks(g: ears.gguf.Gguf, b: [u8], k: str, s: str, n: Names, d: u64, wide: u64, relu: bool) -> Vec<Block> needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let which: Vec<str> = []
-    for l in 0..g.setting("$s.n_layers", 1, 128)? { which.push("$k.$l") }
+    let many = if g.number("$s.n_blocks", 0.0) != 0.0 { "n_blocks" } else { "n_layers" }
+    for l in 0..g.setting("$s.$many", 1, 128)? { which.push("$k.$l") }
     let read = std.tasks.par_map_dynamic(which, 1) { k => found(g, b, k, n, d, wide, relu) }
     let out: Vec<Block> = []
     for i in 0..read.len() {

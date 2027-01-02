@@ -1,0 +1,232 @@
+//! Moonshine (Useful Sensors), written from its published architecture: small models for one language each, which
+//! hear the sound itself rather than its bands.
+namespace ears.moonshine
+
+pub struct Moonshine {
+    first: ears.linear.Linear,
+    w: Vec<f32>,
+    b: Vec<f32>,
+    second: ears.linear.Linear,
+    third: ears.linear.Linear,
+    layers: Vec<Layer>,
+    last: ears.teller.Level,
+    d: u64,
+    heads: u64,
+    turn: ears.teller.Turn,
+    teller: ears.teller.Teller,
+    names: Vec<str>,
+    start: u64,
+    end: u64,
+    most: u64,
+}
+
+struct Layer { norm: ears.teller.Level, qkv: ears.linear.Linear, out: ears.linear.Linear, after: ears.teller.Level, up: ears.linear.Linear, down: ears.linear.Linear }
+
+/// `by`: the turns of the places, none when they are not turned. `sight`: what each row sees, all when it is empty.
+fn Layer.run(s: Layer, mut x: [f32], t: u64, d: u64, h: u64, turn: ears.teller.Turn, by: [f32], sight: [(u64, u64)]) needs { std.tasks.Tasks } {
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let all = s.qkv.apply(y, t)
+    let e = s.out.k() / h
+    let n = e * h
+    if by.len() > 0 { for i in 0..t { turn.run(mut all[i * 3 * n..(i * 3 + 2) * n], e, by[i * turn.part..(i + 1) * turn.part]) } }
+    let seen = ears.parts.look(ears.parts.cut(all, 3 * n, 0, n), ears.parts.cut(all, 3 * n, n, 2 * n), ears.parts.cut(all, 3 * n, 2 * n, 3 * n), t, t, h, sight)
+    ears.num.add(mut x, s.out.apply(seen, t))
+    let b = ears.par.block(t, 2 * t * d * s.up.n())
+    std.tasks.par_for_chunks_mut(mut x, b * d, { _: u64, mut o: [f32] => {
+        let r = o.len() / d
+        let y = o.to_vec()
+        s.after.run(mut y)
+        let z = s.up.here(y, r)
+        ears.num.gelu(mut z)
+        ears.num.add(mut o, s.down.here(z, r))
+    } })
+}
+
+/// The encoder's layers, whose settings start with `s`. `inner`: how wide the rows are when they are compared.
+fn layers(g: ears.gguf.Gguf, b: [u8], s: str, d: u64, inner: u64, wide: u64) -> Vec<Layer> fails { ears.tensors.Wrong } {
+    let layers: Vec<Layer> = []
+    for l in 0..g.setting("$s.n_layers", 1, 128)? {
+        let k = "enc.blocks.$l"
+        layers.push(Layer {
+            norm: ears.teller.Level.load(g, b, "$k.norm_attn", d, 0.00001, true)?,
+            qkv: g.linears(b, ["$k.attn.q", "$k.attn.k", "$k.attn.v"], inner, d)?,
+            out: g.linear(b, "$k.attn.out", d, inner)?,
+            after: ears.teller.Level.load(g, b, "$k.norm_ffn", d, 0.00001, true)?,
+            up: g.linear(b, "$k.ffn.fc1", wide, d)?,
+            down: g.linear(b, "$k.ffn.fc2", d, wide)?,
+        })
+    }
+    layers
+}
+
+/// What is said in `x` (16 kHz, 30 s at most).
+pub fn Moonshine.hear(m: Moonshine, x: [f32]) -> str needs { std.tasks.Tasks } {
+    if x.len() < 1600 { return "" }
+    let d = m.d
+    let t = (x.len() - 127) / 64 + 1
+    let y = m.first.apply(ears.parts.see(x, x.len(), 1, 127, 0, 64, t), t)
+    ears.num.tanhs(mut y)
+    // brought to mean 0 and variance 1 over the whole
+    let mean = ears.num.total(y) / y.len().to_f32()
+    for i in 0..y.len() { y[i] -= mean }
+    let size = ears.num.dot(y, y) / y.len().to_f32() + 0.00001
+    ears.num.scale(mut y, 1.0 / size.sqrt())
+    for i in 0..t {
+        ears.num.times(mut y[i * d..(i + 1) * d], m.w)
+        ears.num.add(mut y[i * d..(i + 1) * d], m.b)
+    }
+    let t2 = (t - 7) / 3 + 1
+    let z = m.second.apply(ears.parts.see(y, t, d, 7, 0, 3, t2), t2)
+    ears.num.gelu(mut z)
+    let t3 = (t2 - 3) / 2 + 1
+    let y = m.third.apply(ears.parts.see(z, t2, 2 * d, 3, 0, 2, t3), t3)
+    ears.num.gelu(mut y)
+    let by = ears.fast.turns(0, t3, m.turn.part, m.turn.base)
+    for l in m.layers { l.run(mut y, t3, d, m.heads, m.turn, by, []) }
+    m.last.run(mut y)
+    let desk = m.teller.sit(y, t3)
+    let first = m.teller.feed(mut desk, m.teller.row(m.start), 1)
+    // nobody says more than 20 pieces a second, in any language
+    ears.teller.words_of(m.names, m.teller.write(mut desk, first, [m.end], std.num.min(m.most - 1, x.len() / 800 + 8)))
+}
+
+pub fn Moonshine.load(g: ears.gguf.Gguf, b: [u8]) -> Moonshine needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let s = "stt.moonshine"
+    let d = g.setting("$s.encoder.d_model", 32, 4096)?
+    let heads = g.setting("$s.encoder.n_heads", 1, 64)?
+    let of = g.setting("$s.decoder.n_heads", 1, 64)?
+    if d % 32 != 0 || d % heads != 0 || d % of != 0 || g.setting("$s.decoder.d_model", d, d)? != d { fail ears.tensors.shape() }
+    let wide = g.setting("$s.encoder.ffn_dim", 32, 16384)?
+    let part = g.number("$s.partial_rotary_factor", 1.0)
+    let base = g.number("$s.rope_theta", 10000.0)
+    let words = g.setting("$s.decoder.vocab_size", 1000, 1 << 20)?
+    if g.pieces.len() < words || !(part > 0.1 && part <= 1.0) { fail ears.tensors.shape() }
+    let layers = layers(g, b, "$s.encoder", d, d, wide)?
+    let names = ears.teller.Names { own_norm: "norm_self", own: "self_attn", cross_norm: "norm_cross", cross: "cross_attn", out: "out", norm: "norm_ffn", up: ["ffn.fc1"], down: "ffn.fc2" }
+    let few = g.setting("$s.decoder.n_kv_heads", 1, 64)?
+    let shape = ears.teller.Shape { layers: g.setting("$s.decoder.n_layers", 1, 128)?, d, wide: g.setting("$s.decoder.ffn_dim", 32, 16384)?, heads: of, few, e: d / of, words, turn: ears.teller.Turn { part: ((d / of).to_f64() * part).to_u64() / 2 * 2, base, pairs: true }, least: 0.00001, even: true, late: true }
+    Moonshine {
+        first: g.floats(b, "enc.conv.0", d, 127)?,
+        w: g.vec(b, "enc.conv.norm.weight", d)?,
+        b: g.vec(b, "enc.conv.norm.bias", d)?,
+        second: g.floats(b, "enc.conv.1", 2 * d, 7 * d)?,
+        third: g.floats(b, "enc.conv.2", d, 6 * d)?,
+        layers,
+        last: ears.teller.Level.load(g, b, "enc.final_norm", d, 0.00001, true)?,
+        d,
+        heads,
+        turn: ears.teller.Turn { part: ((d / heads).to_f64() * part).to_u64() / 2 * 2, base, pairs: true },
+        teller: ears.teller.Teller.load(g, b, "dec.blocks", "dec.final_norm", "dec.token_embd", "dec.output", names, shape)?,
+        names: g.pieces.clone(),
+        start: g.setting("$s.decoder_start_token_id", 0, words - 1)?,
+        end: g.setting("$s.eos_token_id", 0, words - 1)?,
+        most: g.setting("$s.decoder.max_position_embeddings", 16, 1 << 20)?,
+    }
+}
+
+/// The ones made to hear while one speaks: each row sees only what is near it.
+pub struct Live {
+    /// How much quiet values are brought up.
+    lift: f32,
+    least: f32,
+    first: ears.linear.Linear,
+    second: ears.linear.Linear,
+    third: ears.linear.Linear,
+    layers: Vec<Layer>,
+    /// For each layer, how many rows it sees before the next one, and after its own, and one more.
+    near: Vec<(u64, u64)>,
+    last: ears.teller.Level,
+    places: Vec<f32>,
+    most_rows: u64,
+    bridge: Vec<ears.linear.Linear>,
+    d: u64,
+    heads: u64,
+    teller: ears.teller.Teller,
+    names: Vec<str>,
+    start: u64,
+    end: u64,
+    most: u64,
+}
+
+const STEP: u64 = 80
+
+/// What is said in `x` (16 kHz, 30 s at most).
+pub fn Live.hear(m: Live, x: [f32]) -> str needs { std.tasks.Tasks } {
+    if x.len() < 1600 { return "" }
+    let d = m.d
+    let t = (x.len() + STEP - 1) / STEP
+    let y = Vec.filled<f32>(t * STEP, 0.0)
+    ears.num.put(mut y[..x.len()], x)
+    for i in 0..t {
+        let mean = ears.num.total(y[i * STEP..(i + 1) * STEP]) / STEP.to_f32()
+        for j in i * STEP..(i + 1) * STEP { y[j] -= mean }
+        let size = ears.num.dot(y[i * STEP..(i + 1) * STEP], y[i * STEP..(i + 1) * STEP]) / STEP.to_f32() + m.least
+        let by = m.lift / size.sqrt()
+        for j in i * STEP..(i + 1) * STEP {
+            let z = y[j] * by
+            let far = (z.abs() + (z * z + 1.0).sqrt()).ln()
+            y[j] = if z < 0.0 { -far } else { far }
+        }
+    }
+    let z = m.first.apply(y, t)
+    ears.num.silu(mut z)
+    let t2 = (t + 1) / 2
+    let y = m.second.apply(ears.parts.see(z, t, d, 5, 4, 2, t2), t2)
+    ears.num.silu(mut y)
+    let t3 = std.num.min((t2 + 1) / 2, m.most_rows)
+    let z = m.third.apply(ears.parts.see(y, t2, 2 * d, 5, 4, 2, t3), t3)
+    for l in 0..m.layers.len() {
+        let (left, right) = m.near[l]
+        let sight: Vec<(u64, u64)> = []
+        for i in 0..t3 { sight.push((if i + 1 > left { i + 1 - left } else { 0 }, std.num.min(t3, i + std.num.max(right, 1)))) }
+        m.layers[l].run(mut z, t3, d, m.heads, ears.teller.Turn { part: 0, base: 1.0, pairs: true }, [], sight)
+    }
+    m.last.run(mut z)
+    for i in 0..t3 { ears.num.add(mut z[i * d..(i + 1) * d], m.places[i * d..(i + 1) * d]) }
+    for l in m.bridge { z = l.apply(z, t3) }
+    let desk = m.teller.sit(z, t3)
+    let first = m.teller.feed(mut desk, m.teller.row(m.start), 1)
+    ears.teller.words_of(m.names, m.teller.write(mut desk, first, [m.end], std.num.min(m.most - 1, x.len() / 800 + 8)))
+}
+
+pub fn Live.load(g: ears.gguf.Gguf, b: [u8]) -> Live needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let s = "stt.moonshine_streaming"
+    let d = g.setting("$s.encoder.d_model", 32, 4096)?
+    let heads = g.setting("$s.encoder.n_heads", 1, 64)?
+    let e = g.setting("$s.encoder.head_dim", 8, 1024)?
+    let to = g.setting("$s.decoder.d_model", 32, 4096)?
+    let of = g.setting("$s.decoder.n_heads", 1, 64)?
+    let words = g.setting("$s.decoder.vocab_size", 1000, 1 << 20)?
+    let part = g.number("$s.partial_rotary_factor", 1.0)
+    if to % of != 0 || g.pieces.len() < words || !(part > 0.1 && part <= 1.0) || g.setting("$s.encoder.frame_len", STEP, STEP)? != STEP { fail ears.tensors.shape() }
+    let layers = layers(g, b, "$s.encoder", d, heads * e, g.setting("$s.encoder.ffn_dim", 32, 16384)?)?
+    let all = g.numbers("$s.encoder.sliding_windows")
+    if all.len() != 2 * layers.len() { fail ears.tensors.shape() }
+    let near: Vec<(u64, u64)> = []
+    for i in 0..layers.len() { near.push((all[2 * i], all[2 * i + 1])) }
+    let places = g.size("adapter.pos_emb.weight") / d
+    let names = ears.teller.Names { own_norm: "norm_self", own: "self_attn", cross_norm: "norm_cross", cross: "cross_attn", out: "out", norm: "norm_ffn", up: ["ffn.fc1"], down: "ffn.fc2" }
+    let turn = ears.teller.Turn { part: ((to / of).to_f64() * part).to_u64() / 2 * 2, base: g.number("$s.rope_theta", 10000.0), pairs: true }
+    let shape = ears.teller.Shape { layers: g.setting("$s.decoder.n_layers", 1, 128)?, d: to, wide: g.setting("$s.decoder.ffn_dim", 32, 16384)?, heads: of, few: g.setting("$s.decoder.n_kv_heads", 1, 64)?, e: to / of, words, turn, least: 0.00001, even: true, late: true }
+    Live {
+        lift: g.vec(b, "enc.embedder.comp.log_k", 1)?[0].exp(),
+        least: g.number("$s.cmvn_eps", 0.000001).to_f32(),
+        first: g.linear(b, "enc.embedder.linear", d, STEP)?,
+        second: g.linear(b, "enc.embedder.conv1", 2 * d, 5 * d)?,
+        third: g.linear(b, "enc.embedder.conv2", d, 10 * d)?,
+        layers,
+        near,
+        last: ears.teller.Level.load(g, b, "enc.final_norm", d, 0.00001, true)?,
+        places: g.vec(b, "adapter.pos_emb.weight", places * d)?,
+        most_rows: places,
+        bridge: if g.has("adapter.proj.weight") { [g.linear(b, "adapter.proj", to, d)?] } else { [] },
+        d,
+        heads,
+        teller: ears.teller.Teller.load(g, b, "dec.blocks", "dec.final_norm", "dec.token_embd", "dec.lm_head", names, shape)?,
+        names: g.pieces.clone(),
+        start: g.setting("$s.decoder_start_token_id", 0, words - 1)?,
+        end: g.setting("$s.eos_token_id", 0, words - 1)?,
+        most: g.setting("$s.decoder.max_position_embeddings", 16, 1 << 20)?,
+    }
+}

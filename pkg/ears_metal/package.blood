@@ -7,5 +7,9 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["MTLCreateSystemDefaultDevice", "objc_getClass", "sel_registerName", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_msgSend", "memcpy", "open", "close", "mmap", "munmap"]
+        macos: Link {
+            libs: ["objc"]
+            frameworks: ["Metal"]
+        }
     }
 }
