@@ -1,0 +1,37 @@
+//! Where the time of a whole file goes: `parts <recognizer> <voice detector> <language> <wav>`. One thread, so that the parts add up.
+namespace bench.parts
+
+fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 1) }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ears.tensors.Wrong } {
+    let a = std.os.args()
+    provide { std.tasks.Tasks.Deterministic } {
+        let m = ears.voice.models(a[0], ears.voice.read(a[1])?)?
+        let .Some(lang) = ears.voice.language_of(m, a[2]) else { fail ears.tensors.Wrong { why: "no ${a[2]} in this file" } }
+        let x = ears.voice.sound(a[3])?
+        let t0 = std.sys.Clock.now()
+        let speech = ears.whole.voiced(m.vad, m.asr.vad_on, m.asr.vad_off, x, false)
+        let t1 = std.sys.Clock.now()
+        let cuts: Vec<(u64, u64)> = []
+        let long = std.num.parse_u64(a[4]) catch { _ => 625 }
+        let at: u64 = 0
+        while at < speech.len() { cuts.push((at, std.num.min(at + long, speech.len()))); at += long }
+        let (front, enc, dec): (u64, u64, u64) = (0, 0, 0)
+        let rows: u64 = 0
+        for c in cuts {
+            let y = x[c.0 * 640..c.1 * 640]
+            let t = std.sys.Clock.now()
+            let _ = m.asr.fb.frames(y, 0, 0, ears.fbank.num_frames(y.len()))
+            front += std.sys.Clock.now() - t
+            let t = std.sys.Clock.now()
+            let .Some((e, n)) = m.asr.encode(y, lang) else { continue }
+            enc += std.sys.Clock.now() - t
+            rows += n
+            let t = std.sys.Clock.now()
+            let _ = m.asr.written(e, n, lang, 4)
+            dec += std.sys.Clock.now() - t
+        }
+        let kind = if m.asr.enc is .Zip(_) { "zip" } else { "zap" }
+        std.sys.Stdio.eprintln("$kind, ${cuts.len()} pieces, $rows rows; voice detector ${ms(t1 - t0)}, bands ${ms(front)}, encoder with bands ${ms(enc)}, writing ${ms(dec)} ms")
+    }
+}

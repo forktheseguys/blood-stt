@@ -70,7 +70,7 @@ pub struct Model {
     lstm: Option<Lstm>,
     /// How many frames a token lasts, for the models that say so.
     dur: Option<ears.linear.Linear>,
-    fb: ears.fbank.Fbank,
+    pub fb: ears.fbank.Fbank,
     pub left: u64,
     pub chunk: u64,
     pub pieces: Vec<str>,
