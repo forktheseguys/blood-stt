@@ -83,7 +83,7 @@ fn load(b: [u8], path: str) -> Kind needs { ears.card.Cards, std.tasks.Tasks } f
     let g = if ears.ggml.known(b) { ears.ggml.parse(b)? } else { ears.gguf.Gguf.parse(b)? }
     g.path = path.clone()
     let name = g.word("general.architecture", "")
-    if name.starts_with("parakeet") { return .Fast(ears.fast.Fast.load(g, b)?) }
+    if name.starts_with("parakeet") || name == "gigaam" { return .Fast(ears.fast.Fast.load(g, b)?) }
     if name == "whisper" { return .Whisper(ears.whisper.Whisper.load(g, b)?) }
     if name == "canary" { return .Canary(ears.canary.Canary.load(g, b)?) }
     if name == "cohere_v2" { return .Cohere(ears.cohere.Cohere.load(g, b)?) }
@@ -225,7 +225,7 @@ fn timed_biased(m: ears.fast.Fast, language: str, beam: u64, lm: [ears.tlm.Tlm],
     let sound = Vec.filled<f32>(HUSH * FRAME, 0.0)
     ears.num.append(mut sound, x[a * FRAME..to * FRAME])
     let heard = if beam > 1 { m.hear_beam_lm(sound, beam, lm, spm, lm_weight, lm_bonus) } else { m.hear_biased(sound, hotwords, language) }
-    for i in 0..heard.len() { heard[i].frame = std.num.max(a + heard[i].frame * 2, HUSH) - HUSH }
+    for i in 0..heard.len() { heard[i].frame = std.num.max(a + heard[i].frame * m.step, HUSH) - HUSH }
     let out: Vec<ears.text.Word> = []
     for w in ears.text.all_words(m.pieces, heard, 0.0) {
         if w.t * 25.0 + 0.5 < b.to_f64() || b >= last { out.push(w.clone()) }
