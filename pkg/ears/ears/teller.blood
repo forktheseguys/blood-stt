@@ -300,13 +300,17 @@ pub fn Teller.load(g: ears.gguf.Gguf, b: [u8], k: str, last: str, pieces: str, o
     }
 }
 
-/// The pieces that make up `text`, the longest first each time; "Ġ" stands for a space.
+/// The pieces that make up `text`, the longest first each time, written as GPT-2 writes them.
 pub fn pieces_of(names: [str], text: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let known = Map.new<str, u64>()
     for i in 0..names.len() { known.insert(names[i].clone(), i) }
     let all: Vec<str> = []
-    for c in ears.text.scalars(text) { all.push(if c == 32 { "Ġ" } else if c == 10 { "Ċ" } else { std.text.from_scalar(c) }) }
+    for v in std.bytes.of_str(text) {
+        // a byte that is no letter by itself has one after U+0100
+        let c = v.to_u32()
+        all.push(std.text.from_scalar(if c < 33 { c + 256 } else if c >= 127 && c < 161 { c - 127 + 33 + 256 } else if c == 173 { 256 + 67 } else { c }))
+    }
     let i: u64 = 0
     while i < all.len() {
         let to = std.num.min(all.len(), i + 24)

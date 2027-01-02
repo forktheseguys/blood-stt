@@ -579,9 +579,11 @@ pub fn Fast.hear_biased(m: Fast, sound: [f32], hotwords: [str], language: str = 
 }
 
 /// Greedy CTC decoding: removes blanks and collapses repeated adjacent tokens.
-pub fn ctc_greedy(logits: [f32], t: u64, blank: u64) -> Vec<ears.model.Token> {
+pub fn ctc_greedy(logits: [f32], t: u64, blank: u64) -> Vec<ears.model.Token> { ctc_greedy_of(logits, t, blank + 1, blank) }
+
+/// The same when what stands for nothing is not the last of the `stride` choices.
+pub fn ctc_greedy_of(logits: [f32], t: u64, stride: u64, blank: u64) -> Vec<ears.model.Token> {
     let out: Vec<ears.model.Token> = []
-    let stride = blank + 1
     let prev = blank
     for i in 0..t {
         let id = best_of(logits[i * stride..(i + 1) * stride])
