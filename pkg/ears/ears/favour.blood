@@ -12,6 +12,8 @@ namespace ears.favour
 /// What a letter is worth, in the logarithm of a chance. Measured on the words of radiology in French, seven voices: 45 % of them
 /// written right at 0, 68 % at 0.6, 74 % at 1, 76 % at 1.5, where they begin to come where nobody said them.
 pub const LETTER: f32 = 1.0
+/// More letters than that weigh no more: a very long word would be worth losing the rest of the sentence for.
+const MOST: u64 = 12
 /// Shorter phrases are in too many others.
 const LEAST: u64 = 3
 
@@ -105,7 +107,7 @@ fn Favour.add(mut f: Favour, t: str, free: u64, by: Map<str, Vec<u64>>, longest:
         if !reached[b] { continue }
         let key = "$free ${t[..b]}"
         if !places.contains(key) {
-            f.places.push(Place { next: [], letters: letters_in(t[..b]).saturating_sub(free), whole: false })
+            f.places.push(Place { next: [], letters: std.num.min(letters_in(t[..b]).saturating_sub(free), MOST), whole: false })
             places.insert(key.clone(), f.places.len() - 1)
         }
         at[b] = places.get(key) catch { _ => 0 }
@@ -197,6 +199,10 @@ test "phrases that begin alike are one place, and each still ends by itself" {
     let f = Favour.new(outs, ["colon", "colique", "coli", "colon"], "fr", 0, 1.0)
     assert f.phrases == 3 && f.starts[1].len() == 1 && f.after(Begun {}, 1).0.at.len() == 1
     assert near(gained(f, [1, 2]), 5.0) && near(gained(f, [5, 3]), 4.0) && near(gained(f, [1, 3, 4]), 7.0) && near(gained(f, [1, 3, 6]), 4.0)
+}
+test "a very long word weighs no more than a long one" {
+    let f = Favour.new(["<blk>", "▁respons", "abilidad"], ["responsabilidad"], "es", 0, 1.0)
+    assert near(gained(f, [1, 2]), 12.0) && near(f.after(Begun {}, 1).0.owed, 7.0)
 }
 test "a word is known behind an apostrophe" {
     let outs = ["<blk>", "▁l'", "▁d", "’", "épan", "chement", "▁épan", "▁m'"]
