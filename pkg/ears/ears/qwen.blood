@@ -140,7 +140,7 @@ pub fn named(g: ears.gguf.Gguf, names: [str]) -> Vec<u64> fails { ears.tensors.W
 
 /// The language model (Qwen3) whose settings start with `s` and layers with `k`.
 pub fn teller(g: ears.gguf.Gguf, b: [u8], s: str, k: str) -> ears.teller.Teller needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
-    let d = g.setting("$s.hidden_size", 32, 8192)?
+    let d = if g.number("$s.hidden", 0.0) > 0.0 { g.setting("$s.hidden", 32, 8192)? } else { g.setting("$s.hidden_size", 32, 8192)? }
     let heads = g.setting("$s.n_heads", 1, 128)?
     let e = g.setting("$s.head_dim", 8, 1024)?
     let names = ears.teller.Names { own_norm: "norm_attn", own: "attn", cross_norm: "", cross: "", out: "o", norm: "norm_ffn", up: ["ffn.gate", "ffn.up"], down: "ffn.down" }
@@ -149,7 +149,7 @@ pub fn teller(g: ears.gguf.Gguf, b: [u8], s: str, k: str) -> ears.teller.Teller 
     let shape = ears.teller.Shape {
         layers: g.setting("$s.n_layers", 1, 128)?,
         d,
-        wide: g.setting("$s.intermediate_size", 32, 32768)?,
+        wide: if g.number("$s.intermediate", 0.0) > 0.0 { g.setting("$s.intermediate", 32, 32768)? } else { g.setting("$s.intermediate_size", 32, 32768)? },
         heads,
         few: g.setting("$s.n_kv_heads", 1, heads)?,
         e,
@@ -190,6 +190,38 @@ pub fn Qwen.load(g: ears.gguf.Gguf, b: [u8]) -> Qwen needs { std.tasks.Tasks } f
         before: named(g, ["<|im_start|>", "system", "Ċ", "<|im_end|>", "Ċ", "<|im_start|>", "user", "Ċ", "<|audio_start|>"])?,
         after: named(g, ["<|audio_end|>", "<|im_end|>", "Ċ", "<|im_start|>", "assistant", "Ċ"])?,
         words: named(g, ["<asr_text>"])?[0],
+        ends: named(g, ["<|im_end|>", "<|endoftext|>"])?,
+    }
+}
+
+/// Canary-Qwen (NVIDIA): Canary's encoder, whose rows Qwen3 reads as if they were written.
+pub struct CanaryQwen { ear: ears.fast.Ear, bridge: ears.linear.Linear, teller: ears.teller.Teller, names: Vec<str>, before: Vec<u64>, after: Vec<u64>, ends: Vec<u64> }
+
+/// What is said in `x` (16 kHz, 30 s at most), in English.
+pub fn CanaryQwen.hear(m: CanaryQwen, x: [f32]) -> str needs { ears.card.Cards, std.tasks.Tasks } {
+    if x.len() < 1280 { return "" }
+    let (y, t) = m.ear.hear(x)
+    let rows = Vec.new<f32>()
+    for id in m.before { rows.append_move(m.teller.row(id)) }
+    rows.append_move(m.bridge.apply(y, t))
+    for id in m.after { rows.append_move(m.teller.row(id)) }
+    let desk = m.teller.sit([], 0)
+    let y = m.teller.feed(mut desk, rows, m.before.len() + t + m.after.len())
+    ears.whisper.spelled(m.names, m.teller.write(mut desk, y, m.ends, MOST))
+}
+
+pub fn CanaryQwen.load(g: ears.gguf.Gguf, b: [u8]) -> CanaryQwen needs { ears.card.Cards, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let ear = ears.fast.Ear.load(g, b, "stt.canary_qwen.encoder")?
+    let teller = teller(g, b, "stt.canary_qwen.decoder", "dec.blocks")?
+    let before = named(g, ["<|im_start|>", "user", "Ċ"])?
+    for k in ["Trans", "cribe", " the", " following", ":", " "] { before.append_move(ears.teller.pieces_of(g.pieces, k)) }
+    CanaryQwen {
+        bridge: g.linear(b, "enc.proj", teller.d, ear.d)?,
+        ear,
+        teller,
+        names: g.pieces.clone(),
+        before,
+        after: named(g, ["<|im_end|>", "Ċ", "<|im_start|>", "assistant", "Ċ"])?,
         ends: named(g, ["<|im_end|>", "<|endoftext|>"])?,
     }
 }

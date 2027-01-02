@@ -10,12 +10,15 @@ pub enum More {
     Live(ears.moonshine.Live)
     Turbo(ears.granite.Turbo)
     Granite(ears.granite.Granite)
+    Editor(ears.granite.Editor)
+    CanaryQwen(ears.qwen.CanaryQwen)
+    Listener(ears.listener.Listener)
 }
 
 /// Is the model of this name here?
-pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" || name == "sensevoice" || name == "funasr_nano" || name == "medasr" || name == "moonshine_streaming" || name == "granite_speech5_ctc" || name == "granite_speech" }
+pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" || name == "sensevoice" || name == "funasr_nano" || name == "medasr" || name == "moonshine_streaming" || name == "granite_speech5_ctc" || name == "granite_speech" || name == "granite_speech_nar" || name == "canary_qwen" || name == "voxtral" || name == "moss" }
 
-pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { ears.card.Cards, std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let name = g.word("general.architecture", "")
     if name == "moonshine" { return .Moonshine(ears.moonshine.Moonshine.load(g, b)?) }
     if name == "qwen3_asr" { return .Qwen(ears.qwen.Qwen.load(g, b)?) }
@@ -25,11 +28,14 @@ pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } f
     if name == "moonshine_streaming" { return .Live(ears.moonshine.Live.load(g, b)?) }
     if name == "granite_speech5_ctc" { return .Turbo(ears.granite.Turbo.load(g, b)?) }
     if name == "granite_speech" { return .Granite(ears.granite.Granite.load(g, b)?) }
+    if name == "granite_speech_nar" { return .Editor(ears.granite.Editor.load(g, b)?) }
+    if name == "canary_qwen" { return .CanaryQwen(ears.qwen.CanaryQwen.load(g, b)?) }
+    if name == "voxtral" || name == "moss" { return .Listener(ears.listener.Listener.load(g, b)?) }
     fail ears.tensors.Wrong { why: "model file: $name is not a model known here" }
 }
 
 /// What is said in `x` (16 kHz, 30 s at most). `language`: a code ("fr"), or "" for it to find.
-pub fn More.hear(m: More, x: [f32], language: str) -> ears.whisper.Said needs { std.tasks.Tasks } {
+pub fn More.hear(m: More, x: [f32], language: str) -> ears.whisper.Said needs { ears.card.Cards, std.tasks.Tasks } {
     match m {
         .Moonshine(k) => ears.whisper.Said { text: k.hear(x), language: "" }
         .Qwen(k) => k.hear(x, language)
@@ -38,6 +44,9 @@ pub fn More.hear(m: More, x: [f32], language: str) -> ears.whisper.Said needs { 
         .Med(k) => k.hear(x)
         .Turbo(k) => ears.whisper.Said { text: k.hear(x), language: "" }
         .Granite(k) => ears.whisper.Said { text: k.hear(x), language: "" }
+        .Editor(k) => ears.whisper.Said { text: k.hear(x), language: "" }
+        .CanaryQwen(k) => ears.whisper.Said { text: k.hear(x), language: "en" }
+        .Listener(k) => k.hear(x, language)
         .Live(k) => ears.whisper.Said { text: k.hear(x), language: "en" }
     }
 }

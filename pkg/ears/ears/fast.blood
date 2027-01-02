@@ -1025,7 +1025,7 @@ pub fn Ear.load(g: ears.gguf.Gguf, b: [u8], s: str) -> Ear needs { ears.card.Car
     }
     let even = g.word("stt.frontend.normalize", "per_feature") != "none"
     // the graphics card knows none of these
-    let plain = !near && even && g.word("$s.conv_norm_type", "batch_norm") == "batch_norm" && s != "stt.cohere.encoder"
+    let plain = !near && even && g.word("$s.conv_norm_type", "batch_norm") == "batch_norm" && s != "stt.cohere.encoder" && s != "stt.canary_qwen.encoder"
     let d = g.setting("$s.d_model", 32, 4096)?
     if d % 32 != 0 { fail ears.tensors.shape() }
     let bins = g.setting("stt.frontend.num_mels", 8, 512)?

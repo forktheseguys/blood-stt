@@ -59,6 +59,8 @@ pub struct Teller {
     pub grow: f32,
     pub adds: f32,
     pub sharp: f32,
+    /// Does a row look at what comes after it too?
+    pub both: bool,
 }
 
 /// What a layer knows: for each head, the keys and values of what was written; those of the sound.
@@ -141,7 +143,7 @@ fn Look.own(s: Look, m: Teller, x: [f32], n: u64, by: [f32], mut seen: Seen) -> 
             let a = k.times(ask, r, [])
             for j in 0..r {
                 // not what comes after it
-                let to = all - n + i + j + 1
+                let to = if m.both { all } else { all - n + i + j + 1 }
                 ears.num.softmax(mut a[j * all..j * all + to])
                 for p in j * all + to..(j + 1) * all { a[p] = 0.0 }
             }
@@ -185,6 +187,21 @@ fn Block.gated(s: Block, z: [f32], n: u64) -> Vec<f32> {
 
 /// `rows`: the next `n`, one after the other. Gives what the last one becomes.
 pub fn Teller.feed(m: Teller, mut desk: Desk, rows: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = m.pass(mut desk, rows, n)[(n - 1) * m.d..].to_vec()
+    m.last.run(mut y)
+    y
+}
+
+/// What `n` rows that are all there is become, from row `from` on.
+pub fn Teller.whole(m: Teller, rows: [f32], n: u64, from: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let desk = m.sit([], 0)
+    let y = m.pass(mut desk, rows, n)[from * m.d..].to_vec()
+    m.last.run(mut y)
+    y
+}
+
+/// What the next `n` rows become, before the last norm.
+fn Teller.pass(m: Teller, mut desk: Desk, rows: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let d = m.d
     let x = rows.to_vec()
     let by = ears.fast.turns(desk.at, n, m.turn.part, m.turn.base)
@@ -213,9 +230,12 @@ pub fn Teller.feed(m: Teller, mut desk: Desk, rows: [f32], n: u64) -> Vec<f32> n
             ears.num.axpy1(mut o, m.adds, s.down.here(s.gated(s.up.here(y, r), s.down.k()), r))
         } })
     }
-    let y = x[(n - 1) * d..].to_vec()
-    m.last.run(mut y)
-    y
+    x
+}
+
+/// How likely each piece is, for each of `n` rows.
+pub fn Teller.each(m: Teller, y: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if m.out.len() > 0 { m.out[0].apply(y, n) } else { m.pieces.apply(y, n) }
 }
 
 /// How likely each piece is to come next.
@@ -297,6 +317,7 @@ pub fn Teller.load(g: ears.gguf.Gguf, b: [u8], k: str, last: str, pieces: str, o
         grow: 1.0,
         adds: 1.0,
         sharp: 0.0,
+        both: false,
     }
 }
 
