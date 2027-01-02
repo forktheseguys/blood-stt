@@ -1,0 +1,21 @@
+//! What is heard in files of any format, as raw 32-bit floats in `name.f32` beside each: one voice at 16 kHz, or at the rate of the file after the word `own`.
+namespace bench.sound
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let own = false
+    for f in std.os.args() {
+        if f == "own" { own = true; continue }
+        let t = std.sys.Clock.now()
+        let why = ""
+        let b = std.sys.Fs.read(f)?
+        let (x, rate) = try { if own { ears.sounds.open(b)? } else { (ears.sounds.read(b)?, ears.voice.RATE) } } catch { ears.tensors.Wrong { why: w } => {
+            why = w
+            (Vec.new<f32>(), 0u64)
+        } }
+        let ms = (std.sys.Clock.now() - t) / 1000000
+        let o = Vec.with_capacity<u8>(4 * x.len())
+        for v in x { o.push_u32_le(std.f32.to_bits(v)) }
+        std.sys.Fs.write("$f.f32", o)?
+        std.sys.Stdio.write_out("$f: ${x.len()} values, $rate a second, $ms ms $why\n")?
+    }
+}

@@ -272,10 +272,22 @@ pub fn decode_wav(b: [u8]) -> Vec<f32> fails { ears.tensors.Wrong } {
     if rate == RATE { mono } else { resample(mono, rate, RATE) }
 }
 
-/// The sound of a WAV file as mono 16 kHz floats.
+/// The sound of a file of any format `ears.sounds` knows, as mono 16 kHz floats.
 pub fn sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { ears.tensors.Wrong } {
+    // a film is much larger than what is heard in it: only the parts that are needed are read
+    if !path.ends_with(".gz") {
+        match try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) {
+            .Ok(m) => {
+                let x = try ears.sounds.read(m.view_of())
+                m.close() catch { _ => {} }
+                return match x { .Ok(x) => x, .Err(e) => fail ears.tensors.Wrong { why: "$path: ${e.why}" } }
+            }
+            .Err(_) => {}
+        }
+    }
+    // what comes out of another program can be read, but is no file
     let b = read(path)?
-    decode_wav(b) catch { e => fail ears.tensors.Wrong { why: "$path: ${e.why}" } }
+    ears.sounds.read(b) catch { e => fail ears.tensors.Wrong { why: "$path: ${e.why}" } }
 }
 
 /// Scales `x` so its RMS loudness matches `target_db` (dBFS), capping gain at 20x and clipping to [-1, 1].

@@ -329,11 +329,18 @@ for f in silero_vad.onnx.gz tinylid.bin.gz fr-de.tzf.gz; do
 done
 ```
 
-Write down a file (WAV of 8, 16, 24 or 32 bits, at any rate and with any number of channels):
+Write down a file, or the sound of a film, as it is:
 
 ```sh
-out/blood-stt file fr-de.tzf.gz silero_vad.onnx.gz language=fr voice.wav
+out/blood-stt file fr-de.tzf.gz silero_vad.onnx.gz language=fr voice.m4a
 ```
+
+The program reads these by itself, at any rate and with any number of channels, and knows them by what is in them rather than by their name:
+
+- MP3 and MP2, AAC, Apple Lossless, FLAC, Opus, Vorbis, and sound that is not packed (WAV, AIFF, AU, CAF);
+- in files `.mp3`, `.m4a`, `.mp4`, `.mov`, `.aac`, `.ogg`, `.oga`, `.opus`, `.webm`, `.mkv`, `.flac`, `.wav`, `.aiff`, `.caf`, `.au`: voice messages, calls, podcasts, films.
+
+Anything else (WMA, AC-3, AMR, Speex, AVI, MPEG-TS...) goes through [ffmpeg](https://ffmpeg.org) when it is on the computer, or through `afconvert`, which every Mac has. In your own program, `ears.voice.sound(path)` and `ears.sounds.read(bytes)` give the sound of the first kind of files, mono at 16 kHz; they start no other program.
 
 The other engines work the same way, with another file. `language=` is only needed by TinyASR and Canary:
 

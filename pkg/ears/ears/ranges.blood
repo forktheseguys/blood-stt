@@ -1,0 +1,120 @@
+//! Reading what was written with more or fewer bits as it was less or more likely: the range coder of Opus. Written after libopus (Xiph.Org and others, BSD).
+//!
+//! Some plain bits are read from the other end. Past the end, all is zero.
+namespace ears.ranges
+
+const TOP: u64 = 1 << 31
+const LOW: u64 = 1 << 23
+
+pub struct Range { b: [u8], pub size: u64, at: u64, end: u64, held: u64, holds: u64, spent: i64, pub rng: u64, val: u64, ext: u64, rem: u64 }
+
+pub fn Range.of(b: [u8]) -> Range {
+    let r = Range { b, size: b.len(), at: 0, end: 0, held: 0, holds: 0, spent: 9, rng: 128, val: 0, ext: 1, rem: 0 }
+    r.rem = r.byte()
+    r.val = 127 - (r.rem >> 1)
+    r.normal()
+    r
+}
+@inline
+fn Range.byte(mut r: Range) -> u64 {
+    if r.at >= r.size { return 0 }
+    r.at += 1
+    r.b[r.at - 1].to_u64()
+}
+@inline
+fn Range.normal(mut r: Range) {
+    while r.rng <= LOW {
+        r.spent += 8
+        r.rng = r.rng << 8
+        let was = r.rem
+        r.rem = r.byte()
+        r.val = ((r.val << 8) + (255 - ((((was << 8) | r.rem) >> 1) & 255))) & (TOP - 1)
+    }
+}
+@inline
+fn wide(v: u64) -> i64 { 64 - v.leading_zeros().to_i64() }
+
+/// How many bits were read, rounded up.
+@inline
+pub fn Range.tell(r: Range) -> i64 { r.spent - wide(r.rng) }
+/// The same, in eighths of a bit.
+pub fn Range.fine(r: Range) -> i64 {
+    let l = wide(r.rng)
+    let v = r.rng >> (l - 16).to_u64()
+    let b = (v >> 12) - 8
+    if v > [35733u64, 38967, 42495, 46340, 50535, 55109, 60097, 65535][b] { b += 1 }
+    r.spent * 8 - (l * 8 + b.to_i64())
+}
+/// Counts all that is left as read.
+pub fn Range.finish(mut r: Range) { r.spent += (r.size * 8).to_i64() - r.tell() }
+
+/// Where the next one falls, out of `n`; `took` says then what it was.
+@inline
+pub fn Range.fall(mut r: Range, n: u64) -> u64 {
+    r.ext = std.num.max(r.rng / n, 1)
+    n - std.num.min(r.val / r.ext + 1, n)
+}
+@inline
+pub fn Range.took(mut r: Range, from: u64, to: u64, n: u64) {
+    let s = r.ext * (n - to)
+    r.val = if r.val > s { r.val - s } else { 0 }
+    r.rng = std.num.max(if from > 0 { r.ext * (to - from) } else { r.rng - std.num.min(s, r.rng) }, 1)
+    r.normal()
+}
+/// True one time out of `1 << n`.
+@inline
+pub fn Range.rare(mut r: Range, n: u64) -> bool {
+    let s = r.rng >> n
+    let yes = r.val < s
+    if yes { r.rng = s } else { r.val -= s; r.rng -= s }
+    r.normal()
+    yes
+}
+/// One of several, `t` saying how likely those after each are, out of 256 or of `1 << bits`.
+@inline
+pub fn Range.pick(mut r: Range, t: [u8], bits: u64) -> u64 {
+    let by = r.rng >> bits
+    let (s, was, i) = (r.rng, r.rng, 0u64)
+    while true {
+        was = s
+        s = if i < t.len() { by * t[i].to_u64() } else { 0 }
+        if r.val >= s { break }
+        i += 1
+    }
+    r.val -= s
+    r.rng = was - s
+    r.normal()
+    i
+}
+pub fn Range.one(mut r: Range, t: [u8]) -> i64 { r.pick(t, 8).to_i64() }
+/// A number below `n`, all as likely.
+pub fn Range.even(mut r: Range, n: u64) -> u64 {
+    if n < 2 { return 0 }
+    let most = n - 1
+    let w = wide(most).to_u64()
+    if w > 8 {
+        let k = w - 8
+        let t = (most >> k) + 1
+        let s = r.fall(t)
+        r.took(s, s + 1, t)
+        return std.num.min((s << k) | r.plain(k), most)
+    }
+    let s = r.fall(n)
+    r.took(s, s + 1, n)
+    s
+}
+/// Plain bits, from the other end.
+pub fn Range.plain(mut r: Range, n: u64) -> u64 {
+    while r.holds < n {
+        if r.end < r.size {
+            r.end += 1
+            r.held |= r.b[r.size - r.end].to_u64() << r.holds
+        }
+        r.holds += 8
+    }
+    let v = r.held & ((1 << n) - 1)
+    r.held = r.held >> n
+    r.holds -= n
+    r.spent += n.to_i64()
+    v
+}

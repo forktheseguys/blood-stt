@@ -1,0 +1,442 @@
+//! AAC (ISO 14496-3, low complexity), as one voice. Of HE-AAC, all but what it says of the highest pitches, where speech has little.
+namespace ears.aac
+
+const RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+/// What one channel keeps from a part to the next: the half that is not finished, and the shape of its window.
+struct Past { half: Vec<f32>, shape: u64 }
+
+pub struct Aac {
+    pub rate: u64
+    row: u64
+    words: Vec<ears.bits.Words>
+    past: Vec<Past>
+    long: ears.cosines.Cosines, short: ears.cosines.Cosines
+    /// The rising halves of the windows, for the two shapes: long ones, then short ones.
+    rise: Vec<Vec<f32>>
+    power: Vec<f32>
+    noise: u32
+}
+
+/// How a channel is cut: 8 short blocks or a long one, in groups that share how loud their bands are.
+struct Cut { kind: u64, shape: u64, bands: u64, groups: Vec<u64> }
+/// A channel: how each band is written and how loud it is, by group, then its values.
+struct Voice { cut: Cut, kinds: Vec<u64>, loud: Vec<i64>, x: Vec<f32>, filters: Vec<Filter> }
+struct Filter { block: u64, from: u64, to: u64, down: bool, by: Vec<f32> }
+
+fn sine(n: u64) -> Vec<f32> {
+    let w: Vec<f32> = []
+    for i in 0..n { w.push((std.f64.PI * (i.to_f64() + 0.5) / (2 * n).to_f64()).sin().to_f32()) }
+    w
+}
+/// The Kaiser-Bessel shape.
+fn kaiser(n: u64, a: f64) -> Vec<f32> {
+    let (sums, sum): (Vec<f64>, f64) = ([], 0.0)
+    for i in 0..n + 1 {
+        let u = 2.0 * i.to_f64() / n.to_f64() - 1.0
+        let x = std.f64.PI * a * std.num.max(0.0, 1.0 - u * u).sqrt() / 2.0
+        let (term, all) = (1.0f64, 1.0f64)
+        for k in 1u64..60 { term *= (x / k.to_f64()) * (x / k.to_f64()); all += term }
+        sum += all
+        sums.push(sum)
+    }
+    let w: Vec<f32> = []
+    for i in 0..n { w.push((sums[i] / sum).sqrt().to_f32()) }
+    w
+}
+
+/// From what says how the sound is packed (AudioSpecificConfig); none for the kinds of AAC that are not read here.
+pub fn Aac.new(setup: [u8]) -> Option<Aac> {
+    let r = ears.bits.Bits.of(setup)
+    let (kind, row, rate) = what(mut r)
+    if kind == 5 || kind == 29 {
+        // HE-AAC: the rate of the finished sound comes first
+        let _ = r.take(4)
+        r.at -= 4
+        if r.take(4) == 15 { r.at += 24 }
+        kind = r.take(5)
+    } else { let _ = r.take(4) }
+    // parts of 960 values are only for the radio
+    if kind != 1 && kind != 2 && kind != 4 || r.flag() || r.over() { return .None }
+    if row == 15 {
+        row = 0
+        while row < 11 && RATES[row] * 9 > rate * 10 { row += 1 }
+    }
+    of(row, rate)
+}
+fn what(mut r: ears.bits.Bits) -> (u64, u64, u64) {
+    let kind = r.take(5)
+    if kind == 31 { kind = 32 + r.take(6) }
+    let row = r.take(4)
+    let rate = if row == 15 { r.take(24) } else if row < 13 { RATES[row] } else { 0 }
+    // the number of channels: each part says it too
+    if kind == 5 || kind == 29 { r.at += 4 }
+    (kind, row, rate)
+}
+fn of(row: u64, rate: u64) -> Option<Aac> {
+    if row > 12 || rate == 0 { return .None }
+    let t = (ears.aac_tables.FROM, ears.aac_tables.CODES, ears.aac_tables.LENGTHS)
+    let words: Vec<ears.bits.Words> = []
+    for i in 0u64..12 { words.push(ears.bits.Words.new(t.1[t.0[i]..t.0[i + 1]], t.2[t.0[i]..t.0[i + 1]])) }
+    let power: Vec<f32> = []
+    for i in 0u64..8192 { power.push(i.to_f64().pow(4.0 / 3.0).to_f32()) }
+    .Some(Aac {
+        rate, row: std.num.min(row, 11), words, past: [], long: ears.cosines.Cosines.new(1024), short: ears.cosines.Cosines.new(128)
+        rise: [sine(1024), kaiser(1024, 4.0), sine(128), kaiser(128, 6.0)], power, noise: 1
+    })
+}
+
+/// Where each band begins.
+fn Aac.edges(a: Aac, c: Cut) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if c.kind == 2 { for i in 0u64..16 { out.push(ears.aac_tables.SHORT[16 * a.row + i].to_u64()) } } else { for i in 0u64..52 { out.push(ears.aac_tables.LONG[52 * a.row + i].to_u64()) } }
+    out
+}
+
+fn cut(mut r: ears.bits.Bits) -> Option<Cut> {
+    let _ = r.take(1)
+    let c = Cut { kind: r.take(2), shape: r.take(1), bands: 0, groups: [1] }
+    if c.kind == 2 {
+        c.bands = r.take(4)
+        for _ in 0u64..7 { if r.flag() { c.groups[c.groups.len() - 1] += 1 } else { c.groups.push(1) } }
+        if c.bands > 15 { return .None }
+    } else {
+        c.bands = r.take(6)
+        // what guesses a part from those before is not for low complexity
+        if r.flag() || c.bands > 51 { return .None }
+    }
+    .Some(c)
+}
+
+fn Aac.voice(mut a: Aac, mut r: ears.bits.Bits, shared: Option<Cut>) -> Option<Voice> {
+    let all = r.take(8).to_i64()
+    let c = match shared { .Some(c) => c.clone(), .None => cut(mut r) ?? return .None }
+    let edges = a.edges(c)
+    let blocks: u64 = if c.kind == 2 { 8 } else { 1 }
+    let wide = 1024 / blocks
+    let (kinds, loud): (Vec<u64>, Vec<i64>) = ([], [])
+    // how each band is written
+    let size: u64 = if blocks == 8 { 3 } else { 5 }
+    for _ in 0..c.groups.len() {
+        let b: u64 = 0
+        while b < c.bands {
+            let (kind, n) = (r.take(4), 0u64)
+            while true {
+                let v = r.take(size)
+                n += v
+                if v < (1 << size) - 1 || r.over() { break }
+            }
+            if kind == 12 || b + n > c.bands || n == 0 || r.over() { return .None }
+            for _ in 0..n { kinds.push(kind) }
+            b += n
+        }
+    }
+    // how loud each is, told by its difference with the one before; for noise and for what comes from the other channel too, each apart
+    let (sound, noise, place, first) = (all, all - 90, 0i64, true)
+    for k in kinds {
+        if k == 0 { loud.push(0); continue }
+        if k == 13 && first {
+            noise += r.take(9).to_i64() - 256
+            first = false
+            loud.push(noise)
+            continue
+        }
+        let d = (a.words[11].next(mut r) ?? return .None).to_i64() - 60
+        if k == 13 { noise += d; loud.push(noise) } else if k > 13 { place += d; loud.push(place) } else {
+            sound += d
+            if sound < 0 || sound > 255 { return .None }
+            loud.push(sound)
+        }
+    }
+    // a few values that are larger than the tables go
+    let more: Vec<(u64, i64)> = []
+    if r.flag() {
+        if blocks == 8 { return .None }
+        let n = r.take(2) + 1
+        let at = edges[std.num.min(r.take(6), 51)]
+        for _ in 0..n {
+            at += r.take(5)
+            more.push((at, r.take(4).to_i64()))
+        }
+    }
+    let filters: Vec<Filter> = []
+    if r.flag() { filters = a.filters(mut r, c, edges) ?? return .None }
+    if r.flag() { return .None }
+    // the values
+    let (q, x) = (Vec.filled<i32>(1024, 0), Vec.filled<f32>(1024, 0.0))
+    let (at, k): (u64, u64) = (0, 0)
+    for n in c.groups {
+        for b in 0..c.bands {
+            let (kind, from, end) = (kinds[k], edges[b], edges[b + 1])
+            let by = ((loud[k] - 100).to_f64() * 0.25).exp2().to_f32()
+            k += 1
+            if kind == 0 || kind > 12 { continue }
+            for w in at..at + n {
+                if !a.values(mut r, kind, mut q[w * wide + from..w * wide + end]) { return .None }
+                for (i, v) in more { if i >= from && i < end { q[i] += if q[i] > 0 { v.to_i32() } else { -v.to_i32() } } }
+                for i in w * wide + from..w * wide + end { if q[i] != 0 {
+                    let p = a.power[std.num.min(q[i].abs().to_u64(), 8191)] * by
+                    x[i] = if q[i] < 0 { -p } else { p }
+                } }
+            }
+        }
+        at += n
+    }
+    if r.over() { return .None }
+    .Some(Voice { cut: c, kinds, loud, x, filters })
+}
+
+/// The values of one band: by four or by two.
+fn Aac.values(a: Aac, mut r: ears.bits.Bits, kind: u64, mut q: [i32]) -> bool {
+    let (many, base, signed) = if kind < 5 { (4u64, 3u64, kind < 3) } else if kind < 7 { (2u64, 9u64, true) } else if kind < 9 { (2u64, 8u64, false) } else if kind < 11 { (2u64, 13u64, false) } else { (2u64, 17u64, false) }
+    let less: i32 = if !signed { 0 } else if many == 4 { 1 } else { 4 }
+    let i: u64 = 0
+    while i + many <= q.len() {
+        let w = a.words[kind - 1].next(mut r) ?? return false
+        let by = if many == 4 { 27u64 } else { base }
+        for j in 0..many {
+            q[i + j] = (w / by % base).to_i32() - less
+            by /= base
+            if by == 0 { by = 1 }
+        }
+        if !signed {
+            for j in 0..many { if q[i + j] != 0 && r.flag() { q[i + j] = -q[i + j] } }
+            if kind == 11 { for j in 0u64..2 { if q[i + j].abs() == 16 {
+                let n: u64 = 4
+                while n < 13 && r.flag() { n += 1 }
+                let v = ((1u64 << n) + r.take(n)).to_i32()
+                q[i + j] = if q[i + j] < 0 { -v } else { v }
+            } } }
+        }
+        i += many
+    }
+    true
+}
+
+/// How the noise is shaped within a block.
+fn Aac.filters(a: Aac, mut r: ears.bits.Bits, c: Cut, edges: [u64]) -> Option<Vec<Filter>> {
+    let short = c.kind == 2
+    let most: [u64; 12] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39]
+    let most_short: [u64; 12] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+    let top = std.num.min(c.bands, if short { most_short[a.row] } else { most[a.row] })
+    let out: Vec<Filter> = []
+    let last: u64 = 0
+    while edges[last + 1] < (if short { 128 } else { 1024 }) { last += 1 }
+    last += 1
+    for w in 0u64..if short { 8 } else { 1 } {
+        let n = r.take(if short { 1 } else { 2 })
+        let fine = if n > 0 { r.take(1) } else { 0 }
+        let band = last
+        for _ in 0..n {
+            let (size, order) = (r.take(if short { 4 } else { 6 }), r.take(if short { 3 } else { 5 }))
+            let under = band - std.num.min(band, size)
+            if order > 20 { return .None }
+            if order > 0 {
+                let down = r.flag()
+                let bits = fine + 3 - r.take(1)
+                let half = (1u64 << (fine + 2)).to_f64()
+                let by: Vec<f64> = []
+                for m in 0..order {
+                    let v = r.signed(bits).to_f64()
+                    let k = (v * std.f64.PI / 2.0 / (if v >= 0.0 { half - 0.5 } else { half + 0.5 })).sin()
+                    let was = by.clone()
+                    for i in 0..m { by[i] += k * was[m - 1 - i] }
+                    by.push(k)
+                }
+                let f: Vec<f32> = []
+                for v in by { f.push(v.to_f32()) }
+                out.push(Filter { block: w, from: edges[std.num.min(under, top)], to: edges[std.num.min(band, top)], down, by: f })
+            }
+            band = under
+        }
+    }
+    .Some(out)
+}
+
+/// The values of a channel become its sound: 1024 of them added to `out`.
+fn Aac.sound(mut a: Aac, mut v: Voice, channel: u64, mut out: [f32]) {
+    for f in v.filters {
+        let (base, n) = (f.block * 128, f.to - std.num.min(f.from, f.to))
+        for i in 0..n {
+            let at = if f.down { base + f.to - 1 - i } else { base + f.from + i }
+            let y = v.x[at]
+            for j in 1..std.num.min(f.by.len(), i) + 1 { y -= f.by[j - 1] * v.x[if f.down { at + j } else { at - j }] }
+            v.x[at] = y
+        }
+    }
+    while a.past.len() <= channel { a.past.push(Past { half: Vec.filled<f32>(1024, 0.0), shape: v.cut.shape }) }
+    let (was, shape) = (a.past[channel].shape, v.cut.shape)
+    let z = Vec.filled<f32>(2048, 0.0)
+    if v.cut.kind == 2 {
+        let y = Vec.filled<f32>(256, 0.0)
+        for w in 0u64..8 {
+            a.short.open(mut v.x[128 * w..128 * w + 128], mut y)
+            let (up, down) = (if w == 0 { 2 + was } else { 2 + shape }, 2 + shape)
+            for i in 0u64..128 {
+                z[448 + 128 * w + i] += y[i] * a.rise[up][i] * 8.0
+                z[576 + 128 * w + i] += y[128 + i] * a.rise[down][127 - i] * 8.0
+            }
+        }
+    } else {
+        a.long.open(mut v.x, mut z)
+        if v.cut.kind == 3 {
+            for i in 0u64..448 { z[i] = 0.0 }
+            for i in 0u64..128 { z[448 + i] *= a.rise[2 + was][i] }
+        } else { for i in 0u64..1024 { z[i] *= a.rise[was][i] } }
+        if v.cut.kind == 1 {
+            for i in 0u64..128 { z[1472 + i] *= a.rise[2 + shape][127 - i] }
+            for i in 1600u64..2048 { z[i] = 0.0 }
+        } else { for i in 0u64..1024 { z[1024 + i] *= a.rise[shape][1023 - i] } }
+    }
+    for i in 0u64..1024 { out[i] += a.past[channel].half[i] + z[i]; a.past[channel].half[i] = z[1024 + i] }
+    a.past[channel].shape = shape
+}
+
+@overflow(wrap)
+fn next(seed: u32) -> u32 { seed * 1664525 + 1013904223 }
+
+/// Bands that are only noise, and as loud as they say.
+fn Aac.hiss(mut a: Aac, mut v: Voice, mut twin: [Voice], same: [bool]) {
+    let (at, k) = (0u64, 0u64)
+    let edges = a.edges(v.cut)
+    let wide: u64 = if v.cut.kind == 2 { 128 } else { 1024 }
+    for n in v.cut.groups {
+        for b in 0..v.cut.bands {
+            let here = k < v.kinds.len() && v.kinds[k] == 13
+            if here { for w in at..at + n {
+                let (from, end) = (w * wide + edges[b], w * wide + edges[b + 1])
+                let sum: f32 = 0.0
+                for i in from..end {
+                    a.noise = next(a.noise)
+                    let s = (a.noise >> 16).to_f32() - 32767.5
+                    v.x[i] = s
+                    sum += s * s
+                }
+                let by = (v.loud[k].to_f64() * 0.25).exp2().to_f32() / (sum + 0.000001).sqrt()
+                for t in mut twin { if same[k] && t.kinds[k] == 13 {
+                    let other = (t.loud[k].to_f64() * 0.25).exp2().to_f32() / (sum + 0.000001).sqrt()
+                    for i in from..end { t.x[i] = v.x[i] * other }
+                    t.kinds[k] = 12
+                } }
+                for i in from..end { v.x[i] *= by }
+            } }
+            k += 1
+        }
+        at += n
+    }
+}
+
+/// Two channels written together: by their sum and difference, or one from the other.
+fn Aac.pair(a: Aac, mut v: [Voice], same: [bool], told: u64) {
+    let (at, k) = (0u64, 0u64)
+    let edges = a.edges(v[0].cut)
+    let wide: u64 = if v[0].cut.kind == 2 { 128 } else { 1024 }
+    for n in v[0].cut.groups.clone() {
+        for b in 0..v[0].cut.bands {
+            let (left, right, both) = (v[0].kinds[k], v[1].kinds[k], same[k])
+            let by = (if (right == 14) != (both && told == 1) { -1.0f32 } else { 1.0 }) * (-(v[1].loud[k].to_f64()) * 0.25).exp2().to_f32()
+            for w in at..at + n { for i in w * wide + edges[b]..w * wide + edges[b + 1] {
+                let (x, y) = (v[0].x[i], v[1].x[i])
+                if right == 14 || right == 15 { v[1].x[i] = x * by } else if both && left < 12 && right < 12 { v[0].x[i] = x + y; v[1].x[i] = x - y }
+            } }
+            k += 1
+        }
+        at += n
+    }
+}
+
+/// What a part says: nothing when it is damaged or of a kind that is not read.
+fn Aac.parts(mut a: Aac, mut r: ears.bits.Bits, mut out: [f32]) -> Option<u64> {
+    let channel: u64 = 0
+    let heard: u64 = 0
+    let none: Vec<Voice> = []
+    while !r.over() {
+        let id = r.take(3)
+        if id == 7 { return .Some(heard) }
+        if id == 6 {
+            let n = r.take(4)
+            if n == 15 { n = 14 + r.take(8) }
+            r.at += 8 * n
+            continue
+        }
+        let _ = r.take(4)
+        if id == 0 || id == 3 {
+            let v = a.voice(mut r, .None) ?? return .None
+            a.hiss(mut v, mut none, [])
+            let lost = Vec.filled<f32>(1024, 0.0)
+            // the deep sounds of a cinema say nothing
+            if id == 3 { a.sound(mut v, channel, mut lost) } else { a.sound(mut v, channel, mut out); heard += 1 }
+            channel += 1
+        } else if id == 1 {
+            let (shared, same, told): (Option<Cut>, Vec<bool>, u64) = (.None, [], 0)
+            if r.flag() {
+                let c = cut(mut r) ?? return .None
+                told = r.take(2)
+                for _ in 0..c.groups.len() * c.bands { same.push(told == 2 || told == 1 && r.flag()) }
+                shared = .Some(c)
+            }
+            let first = a.voice(mut r, shared) ?? return .None
+            let twins: Vec<Voice> = []
+            twins.push(a.voice(mut r, shared) ?? return .None)
+            while same.len() < std.num.max(first.kinds.len(), twins[0].kinds.len()) { same.push(false) }
+            a.hiss(mut first, mut twins, same)
+            let second = twins.pop() ?? return .None
+            a.hiss(mut second, mut none, [])
+            let v = [first, second]
+            if shared is .Some(_) { a.pair(mut v, same, told) }
+            a.sound(mut v[0], channel, mut out)
+            a.sound(mut v[1], channel + 1, mut out)
+            channel += 2
+            heard += 2
+        } else if id == 4 {
+            let aligned = r.flag()
+            let n = r.take(8)
+            if n == 255 { n += r.take(8) }
+            if aligned { r.at = (r.at + 7) / 8 * 8 }
+            r.at += 8 * n
+        } else if id == 5 {
+            r.at += 6
+            let n = 5 * (r.take(4) + r.take(4) + r.take(4))
+            n += 4 * r.take(2)
+            n += 4 * r.take(3)
+            n += 5 * r.take(4)
+            if r.flag() { r.at += 4 }
+            if r.flag() { r.at += 4 }
+            if r.flag() { r.at += 3 }
+            r.at = (r.at + n + 7) / 8 * 8
+            r.at += 8 * r.take(8)
+        } else { return .None }
+    }
+    .None
+}
+
+/// The sound of one part, added to `out`; silence, and false, when it cannot be read.
+pub fn Aac.packet(mut a: Aac, p: [u8], mut out: Vec<f32>) -> bool {
+    let r = ears.bits.Bits.of(p)
+    let x = Vec.filled<f32>(1024, 0.0)
+    let heard = a.parts(mut r, mut x) ?? 0
+    let by = if heard > 0 { 1.0 / (1024.0 * 32768.0 * heard.to_f32()) } else { 0.0 }
+    for v in x { out.push(v * by) }
+    heard > 0
+}
+
+/// Is there the beginning of an AAC part at `at`?
+pub fn starts(b: [u8], at: u64) -> bool { at + 7 <= b.len() && b[at] == 0xff && b[at + 1] & 0xf6 == 0xf0 && (b[at + 2] >> 2) & 15 < 13 && length(b, at) > 7 }
+fn length(b: [u8], at: u64) -> u64 { ((b[at + 3] & 3).to_u64() << 11) + (b[at + 4].to_u64() << 3) + (b[at + 5] >> 5).to_u64() }
+
+/// A file of parts that each say what they are (ADTS).
+pub fn file(b: [u8]) -> Option<(Vec<f32>, u64)> {
+    let (at, out): (u64, Vec<f32>) = (0, [])
+    let a: Vec<Aac> = []
+    let good = false
+    while at + 7 < b.len() {
+        if !starts(b, at) || at + length(b, at) + 7 < b.len() && !starts(b, at + length(b, at)) { at += 1; continue }
+        let row = ((b[at + 2] >> 2) & 15).to_u64()
+        if a.len() == 0 { a.push(of(row, RATES[row]) ?? return .None) }
+        let head: u64 = if b[at + 1] & 1 == 1 { 7 } else { 9 }
+        let end = std.num.min(at + length(b, at), b.len())
+        if a[0].packet(b[std.num.min(at + head, end)..end], mut out) { good = true }
+        at = end
+    }
+    if good { .Some((out, a[0].rate)) } else { .None }
+}

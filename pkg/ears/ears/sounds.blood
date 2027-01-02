@@ -1,0 +1,673 @@
+//! The sound of a file, whatever it is: first how it is wrapped (WAV, AIFF, MP4, Ogg, Matroska...), then how it is packed (FLAC, MP3, AAC, Opus...).
+namespace ears.sounds
+
+/// How plain values are written: whole numbers, those of 8 bits that are never below zero, fractions, or the two scales of the telephone.
+pub enum Shape { Whole, Above, Float, Mu, Alaw }
+pub struct Plain { pub shape: Shape, pub bits: u64, pub big: bool, pub channels: u64, pub stride: u64 }
+
+enum Kind { Plain(Plain), Flac, Mp3, Aac, Alac, Vorbis, Opus, Other(str) }
+
+/// One sound in a file: how it is packed, what its decoder must know first, and its parts in order.
+struct Track { kind: Kind, setup: Vec<u8>, rate: u64, skip: f64, parts: Vec<Vec<u8>> }
+
+fn wrong(move why: str) -> ears.tensors.Wrong { ears.tensors.Wrong { why } }
+
+fn big(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = (v << 8) | (if i < b.len() { b[i].to_u64() } else { 0 }) }
+    v
+}
+fn little(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { if at + i < b.len() { v |= b[at + i].to_u64() << (8 * i) } }
+    v
+}
+fn is(b: [u8], at: u64, name: str) -> bool {
+    if at + name.len() > b.len() { return false }
+    for i in 0..name.len() { if b[at + i] != name.byte(i) { return false } }
+    true
+}
+/// From `at` and `n` long, or what there is of it.
+fn part(b: [u8], at: u64, n: u64) -> [u8] {
+    let from = std.num.min(at, b.len())
+    b[from..from + std.num.min(n, b.len() - from)]
+}
+fn flat(move shape: Shape, bits: u64, big: bool, channels: u64) -> Kind {
+    let bits = (bits + 7) / 8 * 8
+    .Plain(Plain { shape, bits, big, channels, stride: channels * bits / 8 })
+}
+
+// ---- plain values
+
+fn mu(v: u8) -> f32 {
+    let u = 255 - v.to_i32()
+    let t = ((((u & 15) << 3) + 132) << ((u >> 4) & 7)) - 132
+    (if u >= 128 { -t } else { t }).to_f32() / 32768.0
+}
+fn alaw(v: u8) -> f32 {
+    let u = (v ^ 0x55).to_i32()
+    let e = (u >> 4) & 7
+    let m = ((u & 15) << 4) + 8
+    let t = if e > 0 { (m + 256) << (e - 1) } else { m }
+    (if u >= 128 { t } else { -t }).to_f32() / 32768.0
+}
+
+/// Plain values as one voice, the mean of the channels.
+pub fn plain(b: [u8], p: Plain, mut out: Vec<f32>) {
+    let n = p.bits / 8
+    if n == 0 || n > 8 || p.channels == 0 || p.stride < n * p.channels { return }
+    let scale = 1.0 / p.channels.to_f32()
+    let table: Vec<f32> = []
+    if n == 1 { for v in 0u64..256 {
+        let v = v.to_u8()
+        table.push(match p.shape { .Mu => mu(v), .Alaw => alaw(v), .Above => (v.to_i32() - 128).to_f32() / 128.0, _ => (if v > 127 { v.to_i32() - 256 } else { v.to_i32() }).to_f32() / 128.0 })
+    } }
+    let whole = p.shape is .Whole
+    let half = (1u64 << (p.bits - 1)).to_f64()
+    for i in 0..b.len() / p.stride {
+        let sum: f32 = 0.0
+        for c in 0..p.channels {
+            let at = i * p.stride + c * n
+            if n == 1 { sum += table[b[at].to_u64()]; continue }
+            let v = if p.big { big(b, at, n) } else { little(b, at, n) }
+            sum += if whole {
+                let f = v.to_f64()
+                (if f >= half { f - 2.0 * half } else { f }).to_f32() / half.to_f32()
+            } else if n == 4 { std.f32.from_bits(v.to_u32()) } else if n == 8 { std.f64.from_bits(v).to_f32() } else { 0.0 }
+        }
+        out.push(sum * scale)
+    }
+}
+
+// ---- how a sound is wrapped
+
+/// WAV files that hold more than plain values of 16 kHz. `.None`: nothing of them is known.
+fn wav(b: [u8]) -> Track fails { ears.tensors.Wrong } {
+    let at: u64 = 12
+    let fmt: [u8] = []
+    while at + 8 <= b.len() {
+        let size = little(b, at + 4, 4)
+        let here = part(b, at + 8, size)
+        if is(b, at, "fmt ") { fmt = here }
+        if is(b, at, "data") && fmt.len() >= 16 {
+            let (tag, channels, rate) = (little(fmt, 0, 2), little(fmt, 2, 2), little(fmt, 4, 4))
+            let (stride, bits) = (little(fmt, 12, 2), little(fmt, 14, 2))
+            if tag == 0xfffe { tag = little(fmt, 24, 2) }
+            let shape: Shape = if tag == 3 { .Float } else if tag == 6 { .Alaw } else if tag == 7 { .Mu } else if bits == 8 { .Above } else { .Whole }
+            let kind: Kind = match tag {
+                1 | 3 | 6 | 7 => .Plain(Plain { shape, bits, big: false, channels, stride: std.num.max(stride, channels * (bits / 8)) })
+                0x50 | 0x55 => .Mp3
+                0x1600 => .Aac
+                0xff | 0x1610 => .Aac
+                2 | 0x11 => .Other("ADPCM")
+                0x31 => .Other("GSM")
+                0x160 | 0x161 | 0x162 | 0x163 => .Other("WMA")
+                0x2000 => .Other("AC-3")
+                _ => .Other("WAV of kind $tag")
+            }
+            return Track { kind, setup: [], rate, skip: 0.0, parts: [here.to_vec()] }
+        }
+        at += 8 + size + size % 2
+    }
+    fail wrong("this WAV file holds no sound")
+}
+
+fn aiff(b: [u8]) -> Track fails { ears.tensors.Wrong } {
+    let at: u64 = 12
+    let (kind, rate, sound): (Kind, u64, Vec<u8>) = (.Other("AIFF"), 0, [])
+    while at + 8 <= b.len() {
+        let size = big(b, at + 4, 4)
+        if is(b, at, "COMM") {
+            let (channels, bits) = (big(b, at + 8, 2), big(b, at + 14, 2))
+            // a number of 80 bits
+            let (e, m) = (big(b, at + 16, 2) & 0x7fff, big(b, at + 18, 8))
+            if e >= 0x3fff && e < 0x3fff + 32 { rate = m >> (63 - (e - 0x3fff)) }
+            kind = if is(b, 8, "AIFC") { named(part(b, at + 26, 4), channels, bits) } else { flat(.Whole, bits, true, channels) }
+        }
+        if is(b, at, "SSND") { sound = part(b, at + 16 + big(b, at + 8, 4), size - std.num.min(size, 8 + big(b, at + 8, 4))).to_vec() }
+        at += 8 + size + size % 2
+    }
+    Track { kind, setup: [], rate, skip: 0.0, parts: [sound] }
+}
+
+/// The names Apple gives to ways of writing sound.
+fn named(name: [u8], channels: u64, bits: u64) -> Kind {
+    if is(name, 0, "NONE") || is(name, 0, "twos") { return flat(.Whole, bits, true, channels) }
+    if is(name, 0, "sowt") { return flat(.Whole, bits, false, channels) }
+    if is(name, 0, "raw ") { return flat(if bits == 8 { .Above } else { .Whole }, bits, true, channels) }
+    if is(name, 0, "in24") { return flat(.Whole, 24, true, channels) }
+    if is(name, 0, "in32") { return flat(.Whole, 32, true, channels) }
+    if is(name, 0, "fl32") || is(name, 0, "FL32") { return flat(.Float, 32, true, channels) }
+    if is(name, 0, "fl64") || is(name, 0, "FL64") { return flat(.Float, 64, true, channels) }
+    if is(name, 0, "ulaw") || is(name, 0, "ULAW") { return flat(.Mu, 8, true, channels) }
+    if is(name, 0, "alaw") || is(name, 0, "ALAW") { return flat(.Alaw, 8, true, channels) }
+    if is(name, 0, "mp4a") || is(name, 0, "aac ") { return .Aac }
+    if is(name, 0, "alac") { return .Alac }
+    if is(name, 0, "fLaC") || is(name, 0, "flac") { return .Flac }
+    if is(name, 0, "Opus") || is(name, 0, "opus") { return .Opus }
+    if is(name, 0, ".mp3") || is(name, 0, "ms\0U") { return .Mp3 }
+    if is(name, 0, "ac-3") || is(name, 0, "ec-3") { return .Other("AC-3") }
+    if is(name, 0, "samr") || is(name, 0, "sawb") { return .Other("AMR") }
+    if is(name, 0, "ima4") { return .Other("ADPCM") }
+    if is(name, 0, "enca") || is(name, 0, "drms") { return .Other("protected") }
+    .Other("this kind of")
+}
+
+fn au(b: [u8]) -> Track {
+    let (kind, channels) = (big(b, 12, 4), big(b, 20, 4))
+    let k: Kind = match kind {
+        1 => flat(.Mu, 8, true, channels)
+        27 => flat(.Alaw, 8, true, channels)
+        2 | 3 | 4 | 5 => flat(.Whole, 8 * (kind - 1), true, channels)
+        6 => flat(.Float, 32, true, channels)
+        7 => flat(.Float, 64, true, channels)
+        _ => .Other("this kind of AU")
+    }
+    Track { kind: k, setup: [], rate: big(b, 16, 4), skip: 0.0, parts: [part(b, big(b, 4, 4), b.len()).to_vec()] }
+}
+
+fn caf(b: [u8]) -> Track fails { ears.tensors.Wrong } {
+    let at: u64 = 8
+    let t = Track { kind: .Other("CAF"), setup: [], rate: 0, skip: 0.0, parts: [] }
+    let sound: [u8] = []
+    let (each, sizes): (u64, Vec<u64>) = (0, [])
+    while at + 12 <= b.len() {
+        let size = std.num.min(big(b, at + 4, 8), b.len())
+        let here = part(b, at + 12, size)
+        if is(b, at, "desc") {
+            let r = std.f64.from_bits(big(here, 0, 8))
+            if r >= 1.0 && r < 1000000.0 { t.rate = r.to_u64() }
+            let (how, channels, bits) = (big(here, 12, 4), big(here, 24, 4), big(here, 28, 4))
+            each = big(here, 16, 4)
+            t.kind = if is(here, 8, "lpcm") { flat(if how & 1 == 1 { .Float } else { .Whole }, bits, how & 2 == 0, channels) } else { named(part(here, 8, 4), channels, bits) }
+        }
+        if is(b, at, "kuki") { t.setup = here.to_vec() }
+        if is(b, at, "data") { sound = part(here, 4, here.len()) }
+        if is(b, at, "pakt") {
+            t.skip = big(here, 16, 4).to_f64()
+            let p: u64 = 24
+            while p < here.len() {
+                let v: u64 = 0
+                while p < here.len() {
+                    v = ((v << 7) | (here[p] & 127).to_u64()) & 0xffff_ffff
+                    p += 1
+                    if here[p - 1] < 128 { break }
+                }
+                sizes.push(v)
+            }
+        }
+        at += 12 + size
+    }
+    if t.kind is .Plain(_) { t.parts = [sound.to_vec()]; t.skip = 0.0; return t }
+    let p: u64 = 0
+    if each > 0 { while p < sound.len() { t.parts.push(part(sound, p, each).to_vec()); p += each } }
+    for s in sizes { t.parts.push(part(sound, p, s).to_vec()); p = std.num.min(p + s, sound.len()) }
+    // what is written there for Opus differs from one program to the other; each packet says enough
+    t.setup = if t.kind is .Opus { [1, 2, 0, 0, 0, 0, 0, 0, 0, 0] } else { told(t.setup) }
+    t
+}
+
+/// What a decoder must know, out of the boxes or the descriptors it may be wrapped in.
+fn told(b: [u8]) -> Vec<u8> {
+    // ALAC, in the boxes of older files
+    for at in 0..std.num.min(b.len(), 64) { if is(b, at, "alac") && b.len() >= at + 8 + 24 && !is(b, at + 4, "\0\0\0\0alac") && at + 8 + 24 <= b.len() && big(b, at + 4, 4) == 0 { return b[at + 8..].to_vec() } }
+    if b.len() == 0 || b[0] != 3 { return b.to_vec() }
+    // AAC: a descriptor in another
+    let at: u64 = 0
+    while at + 2 < b.len() {
+        let tag = b[at]
+        at += 1
+        let size: u64 = 0
+        for _ in 0..4 { if at < b.len() {
+            size = (size << 7) | (b[at] & 127).to_u64()
+            at += 1
+            if b[at - 1] < 128 { break }
+        } }
+        if tag == 3 { at += 3 } else if tag == 4 {
+            // the same descriptor is there for MP3
+            if at < b.len() && (b[at] == 0x69 || b[at] == 0x6b) { return [0x6bu8] }
+            at += 13
+        } else if tag == 5 { return part(b, at, size).to_vec() } else { at += size }
+    }
+    []
+}
+
+struct Box { name: [u8], in: [u8], at: u64 }
+/// The boxes of an MP4 file, one after another.
+fn boxes(b: [u8]) -> Vec<Box> {
+    let out: Vec<Box> = []
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        let (size, head) = (big(b, at, 4), 8u64)
+        if size == 1 { size = big(b, at + 8, 8); head = 16 }
+        if size == 0 { size = b.len() - at }
+        if size < head { break }
+        let size = std.num.min(size, b.len() - at)
+        out.push(Box { name: b[at + 4..at + 8], in: part(b, at + head, size - std.num.min(head, size)), at })
+        at += size
+    }
+    out
+}
+/// What the box reached by these names holds.
+fn inside(b: [u8], names: [str]) -> [u8] {
+    let here = b
+    for n in names {
+        let found = false
+        for x in boxes(here) { if is(x.name, 0, n) { here = x.in; found = true; break } }
+        if !found { return [] }
+    }
+    here
+}
+
+fn mp4(b: [u8]) -> Track fails { ears.tensors.Wrong } {
+    let all = boxes(b)
+    let moov: [u8] = []
+    for x in all { if is(x.name, 0, "moov") { moov = x.in } }
+    if moov.len() == 0 { fail wrong("this video or sound was not finished: nothing says what is in it") }
+    let other: Option<Track> = .None
+    for x in boxes(moov) {
+        if !is(x.name, 0, "trak") || !is(inside(x.in, ["mdia", "hdlr"]), 8, "soun") { continue }
+        let t = mp4_track(b, all, moov, x.in)
+        if t.kind is .Other(_) { if other is .None { other = .Some(t) }; continue }
+        return t
+    }
+    other ?? fail wrong("there is no sound in this file")
+}
+
+fn mp4_track(b: [u8], all: [Box], moov: [u8], trak: [u8]) -> Track {
+    let table = inside(trak, ["mdia", "minf", "stbl"])
+    let mdhd = inside(trak, ["mdia", "mdhd"])
+    let ticks = if mdhd.len() > 0 && mdhd[0] == 1 { big(mdhd, 20, 4) } else { big(mdhd, 12, 4) }
+    let what = inside(table, ["stsd"])
+    let e = part(what, 8, big(what, 8, 4))
+    let t = Track { kind: .Other("this kind of"), setup: [], rate: big(e, 32, 2), skip: 0.0, parts: [] }
+    let (channels, bits, more) = (big(e, 24, 2), big(e, 26, 2), 36u64)
+    let version = big(e, 16, 2)
+    if version == 1 { more = 52 }
+    if version == 2 {
+        more = 72
+        let r = std.f64.from_bits(big(e, 40, 8))
+        if r >= 1.0 && r < 1000000.0 { t.rate = r.to_u64() }
+        channels = big(e, 48, 4)
+        bits = big(e, 56, 4)
+    }
+    t.kind = named(part(e, 4, 4), channels, bits)
+    if is(e, 4, "lpcm") {
+        let how = big(e, 60, 4)
+        t.kind = flat(if how & 1 == 1 { .Float } else { .Whole }, bits, how & 2 == 2, channels)
+    }
+    let own = part(e, more, e.len())
+    let wave = inside(own, ["wave"])
+    let kids = boxes(if wave.len() > 0 { wave } else { own })
+    for k in kids {
+        if is(k.name, 0, "esds") { t.setup = told(part(k.in, 4, k.in.len())) }
+        if is(k.name, 0, "alac") && k.in.len() >= 28 { t.setup = k.in[4..].to_vec() }
+        if is(k.name, 0, "dOps") { t.setup = k.in.to_vec() }
+        if is(k.name, 0, "dfLa") { t.setup = k.in.to_vec() }
+        if is(k.name, 0, "enda") && big(k.in, 0, 2) == 1 { if t.kind is .Plain(p) { t.kind = .Plain(Plain { big: false, ..p }) } }
+        if is(k.name, 0, "pcmC") {
+            t.kind = flat(if is(e, 4, "fpcm") { .Float } else { .Whole }, big(k.in, 5, 1), big(k.in, 4, 1) & 1 == 0, channels)
+        }
+    }
+    if t.setup.len() == 1 && t.setup[0] == 0x6b { t.kind = .Mp3 }
+    // what comes before the sound itself
+    let edits = inside(trak, ["edts", "elst"])
+    if edits.len() > 8 && ticks > 0 { for i in 0..std.num.min(big(edits, 4, 4), 8) {
+        let from = if edits[0] == 1 { big(edits, 8 + 20 * i + 8, 8) } else { big(edits, 8 + 12 * i + 4, 4) }
+        if from < 0x7fff_ffff { t.skip = from.to_f64() * t.rate.to_f64() / ticks.to_f64(); break }
+    } }
+    let stride: u64 = if t.kind is .Plain(p) { p.stride } else { 0 }
+    // where each part is: so many in each chunk, each chunk somewhere
+    let (sizes, runs) = (inside(table, ["stsz"]), inside(table, ["stsc"]))
+    let (near, far) = (inside(table, ["stco"]), inside(table, ["co64"]))
+    let (wide, places) = if far.len() > 0 { (8u64, far) } else { (4u64, near) }
+    let small = inside(table, ["stz2"])
+    let (same, count) = (big(sizes, 4, 4), if sizes.len() > 0 { big(sizes, 8, 4) } else { big(small, 8, 4) })
+    let bits = big(small, 7, 1)
+    let (next, run) = (0u64, 0u64)
+    // no more than the file can hold, whatever a damaged one says
+    let room = 2 * b.len()
+    for c in 0..std.num.min(big(places, 4, 4), places.len() / wide) {
+        while run + 1 < std.num.min(big(runs, 4, 4), runs.len() / 12) && big(runs, 8 + 12 * (run + 1), 4) <= c + 1 { run += 1 }
+        let n = std.num.min(big(runs, 8 + 12 * run + 4, 4), count - next)
+        let at = big(places, 8 + wide * c, wide)
+        if at > b.len() { next += n; continue }
+        if stride > 0 {
+            let p = part(b, at, n * stride)
+            if p.len() > room { break }
+            room -= p.len()
+            t.parts.push(p.to_vec())
+            next += n
+            continue
+        }
+        for _ in 0..n {
+            if at >= b.len() { break }
+            let size = if same > 0 { same } else if sizes.len() > 0 { big(sizes, 12 + 4 * next, 4) } else if bits == 4 { (big(small, 12 + next / 2, 1) >> (4 * (1 - next % 2))) & 15 } else { big(small, 12 + next * bits / 8, bits / 8) }
+            let p = part(b, at, size)
+            if p.len() + 1 > room { break }
+            room -= p.len() + 1
+            t.parts.push(p.to_vec())
+            at = std.num.min(at + size, b.len())
+            next += 1
+        }
+    }
+    // the same, for files written piece by piece
+    let tkhd = inside(trak, ["tkhd"])
+    let id = if tkhd.len() > 0 && tkhd[0] == 1 { big(tkhd, 20, 4) } else { big(tkhd, 12, 4) }
+    let usual: u64 = 0
+    for x in boxes(inside(moov, ["mvex"])) { if is(x.name, 0, "trex") && big(x.in, 4, 4) == id { usual = big(x.in, 16, 4) } }
+    for m in all { if is(m.name, 0, "moof") { for x in boxes(m.in) {
+        let head = inside(x.in, ["tfhd"])
+        if !is(x.name, 0, "traf") || big(head, 4, 4) != id { continue }
+        let how = big(head, 1, 3)
+        let (p, from, size) = (8u64, m.at, usual)
+        if how & 1 != 0 { from = big(head, p, 8); p += 8 }
+        if how & 2 != 0 { p += 4 }
+        if how & 8 != 0 { p += 4 }
+        if how & 16 != 0 { size = big(head, p, 4) }
+        let at = from
+        for r in boxes(x.in) { if is(r.name, 0, "trun") {
+            let how = big(r.in, 1, 3)
+            let p: u64 = 8
+            if how & 1 != 0 {
+                let d = big(r.in, p, 4)
+                at = if d < 0x8000_0000 { from.wrapping_add(d) } else { 0 }
+                p += 4
+            }
+            if how & 4 != 0 { p += 4 }
+            for _ in 0..big(r.in, 4, 4) {
+                if p > r.in.len() || at >= b.len() { break }
+                if how & 0x100 != 0 { p += 4 }
+                let s = if how & 0x200 != 0 { big(r.in, p, 4) } else { size }
+                if how & 0x200 != 0 { p += 4 }
+                if how & 0x400 != 0 { p += 4 }
+                if how & 0x800 != 0 { p += 4 }
+                let sound = part(b, at, s)
+                if sound.len() + 1 > room { break }
+                room -= sound.len() + 1
+                t.parts.push(sound.to_vec())
+                at += s
+            }
+        } }
+    } } }
+    t
+}
+
+// ---- Ogg
+
+struct Stream { serial: u64, left: Vec<u8>, packets: Vec<Vec<u8>> }
+
+fn ogg(b: [u8]) -> Vec<Track> fails { ears.tensors.Wrong } {
+    let all: Vec<Stream> = []
+    let at: u64 = 0
+    while at + 27 <= b.len() {
+        if !is(b, at, "OggS") { at += 1; continue }
+        let (serial, count) = (little(b, at + 14, 4), b[at + 26].to_u64())
+        let (k, p) = (all.len(), at + 27 + count)
+        // the last that has this number: a file may be several put one after another
+        for i in 0..all.len() { if all[i].serial == serial { k = i } }
+        if b[at + 5] & 2 != 0 || k == all.len() { k = all.len(); all.push(Stream { serial, left: [], packets: [] }) }
+        if b[at + 5] & 1 == 0 { all[k].left.clear() }
+        for i in 0..count {
+            let n = big(b, at + 27 + i, 1)
+            all[k].left.push_bytes(part(b, p, n))
+            p += n
+            if n < 255 { all[k].packets.push(std.mem.take(mut all[k].left)) }
+        }
+        at = std.num.max(std.num.min(p, b.len()), at + 4)
+    }
+    let out: Vec<Track> = []
+    let what = "this kind of"
+    for s in mut all {
+        if s.packets.len() == 0 { continue }
+        let head = s.packets[0].clone()
+        let t = Track { kind: .Other("?"), setup: [], rate: 0, skip: 0.0, parts: [] }
+        if is(head, 0, "OpusHead") {
+            t = Track { kind: .Opus, setup: head[8..].to_vec(), rate: 48000, skip: 0.0, parts: [] }
+            for i in 2..s.packets.len() { t.parts.push(std.mem.take(mut s.packets[i])) }
+        } else if is(head, 0, "\x01vorbis") && s.packets.len() > 3 {
+            t = Track { kind: .Vorbis, setup: laced([head.clone(), s.packets[1].clone(), s.packets[2].clone()]), rate: little(head, 12, 4), skip: 0.0, parts: [] }
+            for i in 3..s.packets.len() { t.parts.push(std.mem.take(mut s.packets[i])) }
+        } else if is(head, 0, "\x7fFLAC") && head.len() >= 51 {
+            t = Track { kind: .Flac, setup: head[9..].to_vec(), rate: 0, skip: 0.0, parts: [] }
+            for i in 1..s.packets.len() { t.parts.push(std.mem.take(mut s.packets[i])) }
+        } else {
+            if is(head, 0, "Speex ") { what = "Speex" }
+            continue
+        }
+        out.push(t)
+    }
+    if out.len() == 0 { return [Track { kind: .Other(what), setup: [], rate: 0, skip: 0.0, parts: [] }] }
+    out
+}
+
+/// The three first packets of Vorbis, each after its length.
+fn laced(p: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in p {
+        for k in 0u64..4 { out.push(((x.len() >> (8 * k)) & 255).to_u8()) }
+        out.append_copy(x)
+    }
+    out
+}
+
+// ---- Matroska and WebM
+
+/// A number that says how long it is; with the mark of its length when `name`. `.None` at the end, and for an unknown length.
+fn vint(b: [u8], mut at: u64, name: bool) -> Option<u64> {
+    if at >= b.len() || b[at] == 0 { return .None }
+    let n: u64 = 1
+    while (b[at] >> (8 - n).to_u8()) & 1 == 0 { n += 1 }
+    let v = big(b, at, n)
+    at += n
+    if name { return .Some(v) }
+    let v = v & ((1u64 << (7 * n)) - 1)
+    if v == (1u64 << (7 * n)) - 1 { .None } else { .Some(v) }
+}
+
+fn matroska(b: [u8]) -> Track fails { ears.tensors.Wrong } {
+    let tracks: Vec<(u64, u64, Track, Vec<u8>)> = []
+    let at: u64 = 0
+    let (channels, bits, name): (u64, u64, [u8]) = (1, 16, [])
+    while at < b.len() {
+        let id = vint(b, mut at, true) ?? 0
+        if id == 0 { at += 1; continue }
+        let size = vint(b, mut at, false) ?? b.len()
+        // those that hold others are walked into: the segment, the tracks, one track and its sound, the clusters and the groups of blocks
+        if id == 0x18538067 || id == 0x1654AE6B || id == 0x1F43B675 || id == 0xA0 || id == 0xE1 || id == 0x6D80 || id == 0x6240 || id == 0x5034 { continue }
+        if id == 0xAE { tracks.push((0, 0, Track { kind: .Other("?"), setup: [], rate: 8000, skip: 0.0, parts: [] }, [])); channels = 1; bits = 16; name = []; continue }
+        let here = part(b, at, size)
+        if tracks.len() > 0 {
+            let t = tracks.len() - 1
+            if id == 0xD7 { tracks[t].0 = big(here, 0, here.len()) }
+            if id == 0x83 { tracks[t].1 = big(here, 0, here.len()) }
+            if id == 0x86 { name = here }
+            if id == 0x63A2 { tracks[t].2.setup = here.to_vec() }
+            if id == 0x4255 { tracks[t].3 = here.to_vec() }
+            if id == 0x56AA { tracks[t].2.skip = big(here, 0, here.len()).to_f64() / 1000000000.0 }
+            if id == 0xB5 {
+                let r = if here.len() == 4 { std.f32.from_bits(big(here, 0, 4).to_u32()).to_f64() } else { std.f64.from_bits(big(here, 0, 8)) }
+                if r >= 1.0 && r < 1000000.0 { tracks[t].2.rate = r.to_u64() }
+            }
+            if id == 0x9F { channels = big(here, 0, here.len()) }
+            if id == 0x6264 { bits = big(here, 0, here.len()) }
+            if id == 0x86 || id == 0x9F || id == 0x6264 { tracks[t].2.kind = codec(name, channels, bits) }
+        }
+        if id == 0xA3 || id == 0xA1 { block(here, mut tracks) }
+        at = std.num.min(at + std.num.min(size, b.len()), b.len())
+    }
+    let other: Option<Track> = .None
+    for k in 0..tracks.len() {
+        if tracks[k].1 != 2 { continue }
+        let t = tracks[k].2.clone()
+        t.skip *= t.rate.to_f64()
+        if t.kind is .Other(_) { if other is .None { other = .Some(t) }; continue }
+        if t.kind is .Opus { t.setup = part(t.setup, 8, t.setup.len()).to_vec(); t.skip = 0.0 }
+        if t.kind is .Vorbis { t.setup = unlaced(t.setup) }
+        return t
+    }
+    other ?? fail wrong("there is no sound in this file")
+}
+
+fn codec(name: [u8], channels: u64, bits: u64) -> Kind {
+    if is(name, 0, "A_OPUS") { return .Opus }
+    if is(name, 0, "A_VORBIS") { return .Vorbis }
+    if is(name, 0, "A_FLAC") { return .Flac }
+    if is(name, 0, "A_ALAC") { return .Alac }
+    if is(name, 0, "A_MPEG/L") { return .Mp3 }
+    if is(name, 0, "A_AAC") { return .Aac }
+    if is(name, 0, "A_PCM/INT/LIT") { return flat(if bits == 8 { .Above } else { .Whole }, bits, false, channels) }
+    if is(name, 0, "A_PCM/INT/BIG") { return flat(.Whole, bits, true, channels) }
+    if is(name, 0, "A_PCM/FLOAT") { return flat(.Float, bits, false, channels) }
+    if is(name, 0, "A_AC3") || is(name, 0, "A_EAC3") { return .Other("AC-3") }
+    if is(name, 0, "A_DTS") { return .Other("DTS") }
+    .Other("this kind of")
+}
+
+/// A block: of which track, and one part or several.
+fn block(b: [u8], mut tracks: [(u64, u64, Track, Vec<u8>)]) {
+    let at: u64 = 0
+    let who = vint(b, mut at, false) ?? 0
+    let t = tracks.len()
+    for i in 0..tracks.len() { if tracks[i].0 == who && tracks[i].1 == 2 { t = i } }
+    if t == tracks.len() || at + 3 > b.len() { return }
+    let lace = (b[at + 2] >> 1) & 3
+    at += 3
+    let sizes: Vec<u64> = []
+    if lace != 0 {
+        let n = big(b, at, 1)
+        at += 1
+        if lace == 1 { for _ in 0..n {
+            let s: u64 = 0
+            while at < b.len() { s += b[at].to_u64(); at += 1; if b[at - 1] < 255 { break } }
+            sizes.push(s)
+        } } else if lace == 2 { for _ in 0..n { sizes.push((b.len() - std.num.min(at, b.len())) / (n + 1)) } } else {
+            let s: i64 = 0
+            for i in 0..n {
+                let from = at
+                let v = (vint(b, mut at, false) ?? return).to_i64()
+                s = if i == 0 { v } else { s + v - ((1i64 << (7 * (at - from) - 1).to_i64()) - 1) }
+                if s < 0 || s > b.len().to_i64() { return }
+                sizes.push(s.to_u64())
+            }
+        }
+    }
+    sizes.push(b.len())
+    for s in sizes {
+        let p = tracks[t].3.clone()
+        p.push_bytes(part(b, at, s))
+        at = std.num.min(at + s, b.len())
+        tracks[t].2.parts.push(p)
+    }
+}
+
+/// The three first packets of Vorbis, as Matroska keeps them, to the same as `laced`.
+fn unlaced(b: [u8]) -> Vec<u8> {
+    let at: u64 = 1
+    let n: [u64; 2] = [0, 0]
+    for i in 0u64..2 { while at < b.len() { n[i] += b[at].to_u64(); at += 1; if b[at - 1] < 255 { break } } }
+    laced([part(b, at, n[0]).to_vec(), part(b, at + n[0], n[1]).to_vec(), part(b, at + n[0] + n[1], b.len()).to_vec()])
+}
+
+// ---- what is heard
+
+fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.append_copy(p) }
+    out
+}
+
+const UNKNOWN: str = "this kind of AAC sound is not one that this program reads by itself"
+
+/// The sound of a track and its rate.
+fn heard(t: Track) -> (Vec<f32>, u64) fails { ears.tensors.Wrong } {
+    let ahead = t.skip
+    let out: Vec<f32> = []
+    let rate = t.rate
+    match t.kind {
+        .Plain(p) => for b in t.parts { plain(b, p, mut out) }
+        .Mp3 => {
+            let (x, r) = ears.mp3.file(joined(t.parts))
+            out = x
+            rate = r
+        }
+        .Aac => {
+            let good = false
+            if t.setup.len() == 0 && t.parts.len() > 0 && ears.aac.starts(t.parts[0], 0) {
+                // each part says what it is
+                return ears.aac.file(joined(t.parts)) ?? fail wrong(UNKNOWN.clone())
+            }
+            let a = ears.aac.Aac.new(t.setup) ?? fail wrong(UNKNOWN.clone())
+            for p in t.parts { if a.packet(p, mut out) { good = true } }
+            if !good { fail wrong(UNKNOWN.clone()) }
+            rate = a.rate
+        }
+        .Alac => {
+            let a = ears.alac.Alac.new(t.setup) ?? fail wrong("this Apple Lossless sound says nothing of how it is packed")
+            for p in t.parts { let _ = a.packet(p, mut out) }
+            rate = a.rate
+        }
+        .Vorbis => {
+            let v = ears.vorbis.Vorbis.new(t.setup) ?? fail wrong("this Vorbis sound says nothing that can be used of how it is packed")
+            for p in t.parts { v.packet(p, mut out) }
+            rate = v.rate
+        }
+        .Flac => {
+            // the 34 bytes come last, after one or two headers; without them, each part says enough
+            let f = if t.setup.len() < 34 { ears.flac.Flac.bare(t.rate) } else { ears.flac.Flac.new(t.setup[t.setup.len() - 34..])? }
+            for p in t.parts {
+                let r = ears.bits.Bits.of(p)
+                let _ = f.block(mut r, mut out)
+            }
+            rate = f.rate
+        }
+        .Other(what) => fail wrong("$what sound is not one that this program reads by itself")
+        .Opus => {
+            let o = ears.opus.Opus.new(t.setup) ?? fail wrong("this Opus sound says nothing of how it is packed")
+            for p in t.parts { o.packet(p, mut out) }
+            rate = 16000
+            if ahead == 0.0 { ahead = o.skip.to_f64() }
+        }
+    }
+    let skip = if ahead > 0.0 && ahead < 100000.0 { (ahead + 0.5).to_u64() } else { 0 }
+    if skip > 0 && t.rate > 0 { out = out[std.num.min(skip * rate / t.rate, out.len())..].to_vec() }
+    (out, rate)
+}
+
+/// What the file `b` lets hear, as one voice, and at which rate.
+pub fn open(whole: [u8]) -> (Vec<f32>, u64) fails { ears.tensors.Wrong } {
+    let b = whole
+    // the words that some put before the sound: title, artist, picture
+    while is(b, 0, "ID3") && b.len() > 10 {
+        let n = 10 + ((b[6] & 127).to_u64() << 21) + ((b[7] & 127).to_u64() << 14) + ((b[8] & 127).to_u64() << 7) + (b[9] & 127).to_u64()
+        b = part(b, n, b.len())
+    }
+    if (is(b, 0, "RIFF") || is(b, 0, "RF64") || is(b, 0, "BW64")) && is(b, 8, "WAVE") { return heard(wav(b)?)? }
+    if is(b, 0, "FORM") && is(b, 8, "AIF") { return heard(aiff(b)?)? }
+    if is(b, 0, ".snd") { return heard(au(b))? }
+    if is(b, 0, "caff") { return heard(caf(b)?)? }
+    if is(b, 0, "fLaC") { return ears.flac.file(b)? }
+    if is(b, 0, "OggS") {
+        let (out, rate): (Vec<f32>, u64) = ([], 0)
+        for t in ogg(b)? {
+            let (x, r) = heard(t)?
+            if rate == 0 { rate = r }
+            out.append_copy(if r == rate { x } else { ears.voice.resample(x, r, rate) })
+        }
+        return (out, rate)
+    }
+    if big(b, 0, 4) == 0x1A45DFA3 { return heard(matroska(b)?)? }
+    if is(b, 4, "ftyp") || is(b, 4, "moov") || is(b, 4, "mdat") || is(b, 4, "wide") || is(b, 4, "free") || is(b, 4, "skip") { return heard(mp4(b)?)? }
+    if ears.aac.starts(b, 0) { return ears.aac.file(b) ?? fail wrong(UNKNOWN.clone()) }
+    let (x, r) = ears.mp3.file(b)
+    if x.len() > 0 { return (x, r) }
+    fail wrong("this file is not a sound that is known here")
+}
+
+/// What the file `b` lets hear, as one voice at 16 kHz.
+pub fn read(b: [u8]) -> Vec<f32> fails { ears.tensors.Wrong } {
+    let (x, rate) = open(b)?
+    if rate < 1000 || rate > 768000 { fail wrong("a sound of $rate values a second cannot be read") }
+    for i in 0..x.len() { if !(x[i].abs() < 1000000.0) { x[i] = 0.0 } }
+    if rate == ears.voice.RATE { x } else { ears.voice.resample(x, rate, ears.voice.RATE) }
+}

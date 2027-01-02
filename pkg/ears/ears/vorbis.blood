@@ -1,0 +1,417 @@
+//! Vorbis, as one voice. Written after its specification (Xiph.Org).
+//!
+//! Vorbis writes the lowest bit of a byte first. Each byte is turned round as it comes in, so that its words are read as all others; its numbers are turned back.
+namespace ears.vorbis
+
+struct Book { words: ears.bits.Words, many: u64, wide: u64, values: Vec<f32> }
+/// The outline of the pitches: lines between points.
+struct Outline { parts: Vec<u64>, kinds: Vec<(u64, u64, Option<u64>, Vec<Option<u64>>)>, by: u64, x: Vec<u64>, order: Vec<u64>, near: Vec<(u64, u64)> }
+/// What is left once the outline is taken away.
+struct Rest { kind: u64, from: u64, end: u64, size: u64, sorts: u64, book: u64, books: Vec<[Option<u64>; 8]> }
+struct Map { pairs: Vec<(u64, u64)>, part: Vec<u64>, parts: Vec<(u64, u64)> }
+
+pub struct Vorbis {
+    pub rate: u64
+    channels: u64
+    sizes: [u64; 2]
+    books: Vec<Book>, outlines: Vec<Outline>, rests: Vec<Rest>, maps: Vec<Map>, modes: Vec<(u64, u64)>
+    cosines: Vec<ears.cosines.Cosines>
+    rise: Vec<Vec<f32>>
+    loud: Vec<f32>
+    /// The second half of the last block, before its window; none before the first.
+    half: Vec<f32>
+}
+
+fn turned(b: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(b.len())
+    for v in b { out.push(v.reverse_bits()) }
+    out
+}
+@inline
+fn int(mut r: ears.bits.Bits, n: u64) -> u64 { if n == 0 { 0 } else { (r.take(n) << (64 - n)).reverse_bits() } }
+/// How many bits `v` takes.
+fn width(v: u64) -> u64 {
+    let n: u64 = 0
+    while v >> n > 0 { n += 1 }
+    n
+}
+fn fraction(v: u64) -> f32 {
+    let m = (v & 0x1fffff).to_f64() * ((v >> 21 & 0x3ff).to_f64() - 788.0).exp2()
+    (if v >> 31 == 1 { -m } else { m }).to_f32()
+}
+
+/// The words that go with these lengths: each the first that is free.
+fn words(lens: [u8]) -> Option<ears.bits.Words> {
+    let next = Vec.filled<u64>(34, 0)
+    let codes: Vec<u32> = []
+    for l in lens {
+        let n = l.to_u64()
+        if n == 0 { codes.push(0); continue }
+        let code = next[n]
+        if n < 32 && code >> n != 0 { return .None }
+        codes.push((code & 0xffff_ffff).to_u32())
+        let j = n
+        while j > 0 {
+            if next[j] & 1 == 1 {
+                next[j] = if j == 1 { next[1] + 1 } else { next[j - 1] << 1 }
+                break
+            }
+            next[j] += 1
+            j -= 1
+        }
+        let was = code
+        for j in n + 1..33 {
+            if next[j] >> 1 != was { break }
+            was = next[j]
+            next[j] = next[j - 1] << 1
+        }
+    }
+    .Some(ears.bits.Words.new(codes, lens))
+}
+
+fn book(mut r: ears.bits.Bits) -> Option<Book> {
+    if int(mut r, 24) != 0x564342 { return .None }
+    let (wide, many) = (int(mut r, 16), int(mut r, 24))
+    if many > 1 << 18 || wide > 256 || many * wide > 1 << 22 { return .None }
+    let lens: Vec<u8> = []
+    if r.flag() {
+        let n = int(mut r, 5) + 1
+        while lens.len() < many {
+            let k = int(mut r, width(many - lens.len()))
+            if n > 32 || k > many - lens.len() || r.over() { return .None }
+            for _ in 0..k { lens.push(n.to_u8()) }
+            n += 1
+        }
+    } else {
+        let sparse = r.flag()
+        for _ in 0..many {
+            if r.over() { return .None }
+            lens.push(if sparse && !r.flag() { 0 } else { (int(mut r, 5) + 1).to_u8() })
+        }
+    }
+    let b = Book { words: words(lens) ?? return .None, many, wide, values: [] }
+    let kind = int(mut r, 4)
+    if kind == 0 { return .Some(b) }
+    if kind > 2 || wide == 0 { return .None }
+    let (least, step) = (fraction(int(mut r, 32)), fraction(int(mut r, 32)))
+    let bits = int(mut r, 4) + 1
+    let follow = r.flag()
+    let n = many * wide
+    if kind == 1 {
+        n = 1
+        while power(n + 1, wide, many) { n += 1 }
+    }
+    let by: Vec<f32> = []
+    for _ in 0..n {
+        if r.over() { return .None }
+        by.push(int(mut r, bits).to_f32())
+    }
+    for i in 0..many {
+        let (last, div) = (0.0f32, 1u64)
+        for k in 0..wide {
+            let at = if kind == 2 { i * wide + k } else { i / div % n }
+            let v = by[at] * step + least + last
+            if follow { last = v }
+            b.values.push(v)
+            if div <= many { div *= n }
+        }
+    }
+    .Some(b)
+}
+/// Is `v`, multiplied `n` times, no more than `most`?
+fn power(v: u64, n: u64, most: u64) -> bool {
+    let p: u64 = 1
+    for _ in 0..n {
+        p *= v
+        if p > most { return false }
+    }
+    true
+}
+
+fn outline(mut r: ears.bits.Bits, books: u64) -> Option<Outline> {
+    // the older kind was given up in 2001
+    if int(mut r, 16) != 1 { return .None }
+    let f = Outline { parts: [], kinds: [], by: 1, x: [], order: [], near: [] }
+    let most: u64 = 0
+    for _ in 0..int(mut r, 5) {
+        let p = int(mut r, 4)
+        f.parts.push(p)
+        most = std.num.max(most, p + 1)
+    }
+    for _ in 0..most {
+        let (wide, bits) = (int(mut r, 3) + 1, int(mut r, 2))
+        let main: Option<u64> = if bits > 0 { .Some(int(mut r, 8)) } else { .None }
+        let each: Vec<Option<u64>> = []
+        for _ in 0u64..1 << bits {
+            let b = int(mut r, 8)
+            each.push(if b == 0 { .None } else { .Some(b - 1) })
+        }
+        for b in each { if (b ?? 0) >= books { return .None } }
+        if (main ?? 0) >= books { return .None }
+        f.kinds.push((wide, bits, main, each))
+    }
+    f.by = int(mut r, 2) + 1
+    let bits = int(mut r, 4)
+    f.x = [0, 1 << bits]
+    for p in f.parts { for _ in 0..f.kinds[p].0 { f.x.push(int(mut r, bits)) } }
+    for i in 0..f.x.len() { f.order.push(i) }
+    let x = f.x.clone()
+    f.order.sort_by({ a, b => x[a].cmp(x[b]) })
+    for k in 1..x.len() { if x[f.order[k]] == x[f.order[k - 1]] { return .None } }
+    for i in 0..x.len() {
+        let (low, high) = (0u64, 1u64)
+        for k in 0..i {
+            if x[k] < x[i] && x[k] > x[low] { low = k }
+            if x[k] > x[i] && x[k] < x[high] { high = k }
+        }
+        f.near.push((low, high))
+    }
+    .Some(f)
+}
+
+fn rest(mut r: ears.bits.Bits, books: [Book]) -> Option<Rest> {
+    let kind = int(mut r, 16)
+    let (from, end, size) = (int(mut r, 24), int(mut r, 24), int(mut r, 24) + 1)
+    let (sorts, main) = (int(mut r, 6) + 1, int(mut r, 8))
+    if kind > 2 || end < from || main >= books.len() || books[main].wide == 0 { return .None }
+    let bits: Vec<u64> = []
+    for _ in 0..sorts {
+        let low = int(mut r, 3)
+        bits.push(if r.flag() { low + 8 * int(mut r, 5) } else { low })
+    }
+    let all: Vec<[Option<u64>; 8]> = []
+    for b in bits {
+        let row: [Option<u64>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
+        for k in 0u64..8 { if (b >> k) & 1 == 1 {
+            let n = int(mut r, 8)
+            if n >= books.len() || books[n].values.len() == 0 { return .None }
+            row[k] = .Some(n)
+        } }
+        all.push(row)
+    }
+    .Some(Rest { kind, from, end, size, sorts, book: main, books: all })
+}
+
+/// From the three first packets, each after its length.
+pub fn Vorbis.new(setup: [u8]) -> Option<Vorbis> {
+    let (at, p): (u64, Vec<Vec<u8>>) = (0, [])
+    while p.len() < 3 {
+        if at + 4 > setup.len() { return .None }
+        let n = ears.tensors.u32_at(setup, at).to_u64()
+        if at + 4 + n > setup.len() || n < 7 { return .None }
+        p.push(turned(setup[at + 4..at + 4 + n]))
+        at += 4 + n
+    }
+    let r = ears.bits.Bits.of(p[0])
+    r.at = 88
+    let (channels, rate) = (int(mut r, 8), int(mut r, 32))
+    r.at = 28 * 8
+    let sizes: [u64; 2] = [1 << int(mut r, 4), 1 << int(mut r, 4)]
+    if channels == 0 || rate == 0 || sizes[0] < 64 || sizes[1] < sizes[0] || sizes[1] > 8192 || r.over() { return .None }
+    let v = Vorbis { rate, channels, sizes, books: [], outlines: [], rests: [], maps: [], modes: [], cosines: [], rise: [], loud: [], half: [] }
+    let r = ears.bits.Bits.of(p[2])
+    r.at = 56
+    for _ in 0..int(mut r, 8) + 1 { v.books.push(book(mut r) ?? return .None) }
+    for _ in 0..int(mut r, 6) + 1 { if int(mut r, 16) != 0 { return .None } }
+    for _ in 0..int(mut r, 6) + 1 { v.outlines.push(outline(mut r, v.books.len()) ?? return .None) }
+    for _ in 0..int(mut r, 6) + 1 { v.rests.push(rest(mut r, v.books) ?? return .None) }
+    for _ in 0..int(mut r, 6) + 1 {
+        if int(mut r, 16) != 0 { return .None }
+        let m = Map { pairs: [], part: [], parts: [] }
+        let n = if r.flag() { int(mut r, 4) + 1 } else { 1 }
+        if r.flag() {
+            let bits = width(channels - 1)
+            for _ in 0..int(mut r, 8) + 1 {
+                let (a, b) = (int(mut r, bits), int(mut r, bits))
+                if a == b || a >= channels || b >= channels { return .None }
+                m.pairs.push((a, b))
+            }
+        }
+        if int(mut r, 2) != 0 { return .None }
+        for _ in 0..channels { m.part.push(if n > 1 { int(mut r, 4) } else { 0 }) }
+        for _ in 0..n {
+            let _ = int(mut r, 8)
+            m.parts.push((int(mut r, 8), int(mut r, 8)))
+        }
+        for k in m.part { if k >= n { return .None } }
+        for (a, b) in m.parts { if a >= v.outlines.len() || b >= v.rests.len() { return .None } }
+        v.maps.push(m)
+    }
+    for _ in 0..int(mut r, 6) + 1 {
+        let big = r.take(1)
+        if int(mut r, 32) != 0 { return .None }
+        let m = int(mut r, 8)
+        if m >= v.maps.len() { return .None }
+        v.modes.push((big, m))
+    }
+    if r.over() { return .None }
+    for n in sizes {
+        v.cosines.push(ears.cosines.Cosines.new(n / 2))
+        let w: Vec<f32> = []
+        for i in 0..n / 2 {
+            let s = (std.f64.PI * (i.to_f64() + 0.5) / n.to_f64()).sin()
+            w.push((std.f64.PI / 2.0 * s * s).sin().to_f32())
+        }
+        v.rise.push(w)
+    }
+    for i in 0u64..256 { v.loud.push((10.0f64).pow((i.to_f64() - 255.0) * 7.0 / 256.0).to_f32()) }
+    .Some(v)
+}
+
+/// The outline of one channel, as one factor for each of the `n` pitches; none when there is nothing to hear.
+fn Vorbis.trace(v: Vorbis, mut r: ears.bits.Bits, which: u64, n: u64, mut out: [f32]) -> bool {
+    let f = v.outlines[which]
+    if !r.flag() { return false }
+    let tops: [u64; 4] = [256, 128, 86, 64]
+    let top = tops[f.by - 1]
+    let y: Vec<i64> = [int(mut r, width(top - 1)).to_i64(), int(mut r, width(top - 1)).to_i64()]
+    for p in f.parts {
+        let (wide, bits, main, each) = f.kinds[p]
+        let sort: u64 = 0
+        if main is .Some(b) { sort = v.books[b].words.next(mut r) ?? return false }
+        for _ in 0..wide {
+            let b = each[sort & ((1 << bits) - 1)]
+            sort >>= bits
+            y.push(if b is .Some(b) { (v.books[b].words.next(mut r) ?? return false).to_i64() } else { 0 })
+        }
+    }
+    if r.over() { return false }
+    let top = top.to_i64()
+    let used = Vec.filled<bool>(y.len(), false)
+    used[0] = true
+    used[1] = true
+    for i in 2..y.len() {
+        let (a, b) = f.near[i]
+        let (x0, x1, x) = (f.x[a].to_i64(), f.x[b].to_i64(), f.x[i].to_i64())
+        let (d, off) = (y[b] - y[a], 0i64)
+        off = d.abs() * (x - x0) / (x1 - x0)
+        let guess = if d < 0 { y[a] - off } else { y[a] + off }
+        let (up, down, val) = (top - guess, guess, y[i])
+        if val == 0 { y[i] = guess; continue }
+        used[a] = true
+        used[b] = true
+        used[i] = true
+        let room = 2 * std.num.min(up, down)
+        y[i] = if val >= room { if up > down { val - down + guess } else { guess - val + up - 1 } } else if val & 1 == 1 { guess - (val + 1) / 2 } else { guess + val / 2 }
+        y[i] = std.num.max(0, std.num.min(y[i], top - 1))
+    }
+    // the lines from one point to the next
+    let (x0, y0) = (0u64, y[0] * f.by.to_i64())
+    for k in 1..f.order.len() {
+        let i = f.order[k]
+        if !used[i] { continue }
+        let (x1, y1) = (f.x[i], y[i] * f.by.to_i64())
+        let (dx, dy) = ((x1 - x0).to_i64(), y1 - y0)
+        let base = dy / dx
+        let (less, err, at, way) = (dy.abs() - base.abs() * dx, 0i64, y0, if dy < 0 { -1i64 } else { 1 })
+        for x in x0..std.num.min(x1, n) {
+            out[x] = v.loud[std.num.max(0, std.num.min(at, 255)).to_u64()]
+            at += base
+            err += less
+            if err >= dx { err -= dx; at += way }
+        }
+        x0 = x1
+        y0 = y1
+    }
+    for x in std.num.min(x0, n)..n { out[x] = v.loud[std.num.max(0, std.num.min(y0, 255)).to_u64()] }
+    true
+}
+
+/// What is left, for the channels `who`, into `x`; it stops where the packet does.
+fn Vorbis.fill(v: Vorbis, mut r: ears.bits.Bits, which: u64, n: u64, who: [u64], silent: [bool], mut x: [Vec<f32>]) {
+    let q = v.rests[which]
+    let all = q.kind == 2
+    let skip: Vec<bool> = []
+    let none = true
+    for c in who { skip.push(silent[c]); none = none && silent[c] }
+    if none || who.len() == 0 { return }
+    let size = if all { n * who.len() } else { n }
+    let (from, end) = (std.num.min(q.from, size), std.num.min(q.end, size))
+    let parts = (end - from) / q.size
+    let many: u64 = if all { 1 } else { who.len() }
+    let wide = v.books[q.book].wide
+    let sorts = Vec.filled<Vec<u64>>(many, Vec.filled<u64>(parts + wide, 0))
+    for pass in 0u64..8 {
+        let p: u64 = 0
+        while p < parts {
+            if pass == 0 { for c in 0..many { if all || !skip[c] {
+                let t = v.books[q.book].words.next(mut r) ?? return
+                for i in 0..wide {
+                    sorts[c][p + wide - 1 - i] = t % q.sorts
+                    t /= q.sorts
+                }
+            } } }
+            let stop = std.num.min(p + wide, parts)
+            while p < stop {
+                for c in 0..many { if all || !skip[c] {
+                    if q.books[sorts[c][p]][pass] is .Some(k) {
+                        let b = v.books[k]
+                        let (at, w) = (from + p * q.size, b.wide)
+                        let i: u64 = 0
+                        while i + w <= q.size {
+                            let e = b.words.next(mut r) ?? return
+                            if r.over() { return }
+                            for j in 0..w {
+                                let y = b.values[e * w + j]
+                                if all { x[who[(at + i + j) % who.len()]][(at + i + j) / who.len()] += y } else if q.kind == 1 { x[who[c]][at + i + j] += y } else { x[who[c]][at + i / w + j * (q.size / w)] += y }
+                            }
+                            i += w
+                        }
+                    }
+                } }
+                p += 1
+            }
+        }
+    }
+}
+
+/// The sound of one packet, added to `out`.
+pub fn Vorbis.packet(mut v: Vorbis, p: [u8], mut out: Vec<f32>) {
+    let data = turned(p)
+    let r = ears.bits.Bits.of(data)
+    if r.take(1) == 1 || p.len() == 0 { return }
+    let mode = int(mut r, width(v.modes.len() - 1))
+    if mode >= v.modes.len() { return }
+    let (big, m) = v.modes[mode]
+    if big == 1 { r.at += 2 }
+    let n = v.sizes[big] / 2
+    let (x, lines): (Vec<Vec<f32>>, Vec<Vec<f32>>) = (Vec.filled<Vec<f32>>(v.channels, Vec.filled<f32>(n, 0.0)), Vec.filled<Vec<f32>>(v.channels, Vec.filled<f32>(n, 0.0)))
+    let (silent, mute): (Vec<bool>, Vec<bool>) = ([], [])
+    for c in 0..v.channels {
+        let s = !v.trace(mut r, v.maps[m].parts[v.maps[m].part[c]].0, n, mut lines[c])
+        silent.push(s)
+        mute.push(s)
+    }
+    for (a, b) in v.maps[m].pairs { if !silent[a] || !silent[b] { silent[a] = false; silent[b] = false } }
+    for k in 0..v.maps[m].parts.len() {
+        let who: Vec<u64> = []
+        for c in 0..v.channels { if v.maps[m].part[c] == k { who.push(c) } }
+        v.fill(mut r, v.maps[m].parts[k].1, n, who, silent, mut x)
+    }
+    let pairs = v.maps[m].pairs
+    for k in 0..pairs.len() {
+        let (a, b) = pairs[pairs.len() - 1 - k]
+        for i in 0..n {
+            let (s, d) = (x[a][i], x[b][i])
+            let (l, q) = if s > 0.0 { if d > 0.0 { (s, s - d) } else { (s + d, s) } } else if d > 0.0 { (s, s + d) } else { (s - d, s) }
+            x[a][i] = l
+            x[b][i] = q
+        }
+    }
+    // the same window for all: one voice is enough from here
+    let (sum, by) = (Vec.filled<f32>(n, 0.0), 1.0 / v.channels.to_f32())
+    for c in 0..v.channels { if !mute[c] { for i in 0..n { sum[i] += x[c][i] * lines[c][i] * by } } }
+    let z = Vec.filled<f32>(2 * n, 0.0)
+    v.cosines[big].open(mut sum, mut z)
+    let before = v.half.len()
+    if before > 0 {
+        // from the middle of the block before to the middle of this one
+        let small = std.num.min(before, n)
+        let w = v.rise[if small == v.sizes[0] / 2 { 0 } else { 1 }].clone()
+        let (from, back) = (before / 2 - small / 2, n / 2 - small / 2)
+        for i in 0..from { out.push(v.half[i]) }
+        for i in 0..small { out.push(v.half[from + i] * w[small - 1 - i] + z[back + i] * w[i]) }
+        for i in back + small..n { out.push(z[i]) }
+    }
+    v.half = z[n..].to_vec()
+}
