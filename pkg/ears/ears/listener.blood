@@ -1,0 +1,270 @@
+//! Models made of Whisper's ear and a language model, which reads what the ear gives as if it were written: Voxtral
+//! (Mistral) and MOSS-Transcribe-Diarize (OpenMOSS). And Voxtral Realtime, which hears and writes at once.
+namespace ears.listener
+
+/// Frames of 10 ms in 30 s, what the ear was made for.
+const FULL: u64 = 3000
+/// Rows of the ear that make one for the language model.
+const JOIN: u64 = 4
+const MOST: u64 = 448
+
+pub struct Listener {
+    waves: ears.linear.Packed,
+    bands: Vec<ears.fast.Band>,
+    first: ears.linear.Linear,
+    second: ears.linear.Linear,
+    places: Vec<f32>,
+    layers: Vec<ears.writer.Block>,
+    heads: u64,
+    last: ears.fast.Norm,
+    d: u64,
+    up: ears.linear.Linear,
+    down: ears.linear.Linear,
+    /// One when rows are brought to one size before they are read.
+    even: Vec<ears.fast.Norm>,
+    teller: ears.teller.Teller,
+    names: Vec<str>,
+    before: Vec<u64>,
+    after: Vec<u64>,
+    ends: Vec<u64>,
+    /// The digits, for a model that is told the time every five seconds; none for the others.
+    digits: Vec<u64>,
+    /// What comes after the language it is told, if anything.
+    go: Vec<u64>,
+}
+
+/// What is said in `x` (16 kHz, 30 s at most). `language`: a code ("fr"), or "" for it to tell.
+pub fn Listener.hear(m: Listener, x: [f32], language: str) -> ears.whisper.Said needs { std.tasks.Tasks } {
+    if x.len() < 1600 { return ears.whisper.Said { text: "", language: "" } }
+    let d = m.d
+    let sound = x[..std.num.min(x.len(), FULL * 160)]
+    let bands = ears.whisper.listen(m.waves, m.bands, sound, FULL)
+    let y = m.first.apply(ears.vad.im2col(bands, FULL, m.bands.len(), FULL, 1), FULL)
+    ears.num.gelu(mut y)
+    let t = FULL / 2
+    let z = m.second.apply(ears.vad.im2col(y, FULL, d, t, 2), t)
+    ears.num.gelu(mut z)
+    ears.num.add(mut z, m.places)
+    for l in m.layers { l.hear(mut z, t, d, m.heads) }
+    m.last.run(mut z)
+    let n = if m.digits.len() == 0 { t / JOIN } else { std.num.min((sound.len() + 1279) / 1280, t / JOIN) }
+    let w = m.up.apply(z[..n * JOIN * d], n)
+    if m.even.len() > 0 { ears.num.silu(mut w) } else { ears.num.gelu(mut w) }
+    let heard = m.down.apply(w, n)
+    for s in m.even { s.run(mut heard) }
+    let to = m.teller.d
+    let rows = Vec.new<f32>()
+    for id in m.before { rows.append_move(m.teller.row(id)) }
+    let from: u64 = 0
+    if m.digits.len() > 0 {
+        // 12.5 rows a second
+        let sec: u64 = 5
+        while sec <= n * 2 / 25 {
+            let at = sec / 5 * 62
+            ears.num.append(mut rows, heard[from * to..at * to])
+            from = at
+            if sec >= 10 { rows.append_move(m.teller.row(m.digits[sec / 10])) }
+            rows.append_move(m.teller.row(m.digits[sec % 10]))
+            sec += 5
+        }
+    }
+    ears.num.append(mut rows, heard[from * to..])
+    let after = m.after.clone()
+    if m.go.len() > 0 {
+        if language != "" { for k in ["lang", ":", language.clone()] { after.append_move(ears.teller.pieces_of(m.names, k)) } }
+        after.append_move(m.go.clone())
+    }
+    for id in after { rows.append_move(m.teller.row(id)) }
+    let desk = m.teller.sit([], 0)
+    let y = m.teller.feed(mut desk, rows, rows.len() / to)
+    let text = ears.whisper.spelled(m.names, m.teller.write(mut desk, y, m.ends, MOST))
+    ears.whisper.Said { text: if m.digits.len() > 0 { said(text) } else { text }, language: language.clone() }
+}
+
+/// The words without when they were said and by whom: "[0.48][S01] Hello.[1.2]" is "Hello.".
+pub fn said(text: str) -> str {
+    let out = ""
+    let held = ""
+    let inside = false
+    for c in ears.text.scalars(text) {
+        let l = std.text.from_scalar(c)
+        if c == 91 {
+            out.push(held)
+            held = l
+            inside = true
+            continue
+        }
+        if !inside { out.push(l); continue }
+        held.push(l)
+        if c == 93 {
+            out.push(" ")
+            held = ""
+            inside = false
+        } else if !(c >= 48 && c < 58 || c == 46 || c == 58 || c == 83) {
+            // not one of them
+            out.push(held)
+            held = ""
+            inside = false
+        }
+    }
+    out.push(held)
+    std.text.join(out.split(" ").filter({ w => w.len() > 0 }), " ")
+}
+
+pub fn Listener.load(g: ears.gguf.Gguf, b: [u8]) -> Listener needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let moss = g.word("general.architecture", "") == "moss"
+    let s = if moss { "stt.moss" } else { "stt.voxtral" }
+    let d = g.setting("$s.encoder.d_model", 32, 4096)?
+    let heads = g.setting("$s.encoder.n_heads", 1, 64)?
+    let bins = g.setting("$s.encoder.num_mel_bins", 8, 512)?
+    if d % 32 != 0 || d % heads != 0 || g.setting("$s.encoder.max_source_positions", FULL / 2, FULL / 2)? != FULL / 2 || (g.setting(if moss { "$s.audio_merge_size" } else { "$s.projector.downsample_factor" }, JOIN, JOIN)?) != JOIN { fail ears.tensors.shape() }
+    let names = ears.writer.Names { own_norm: "norm_attn", own: "attn", cross_norm: "", cross: "", out: "out", norm: "norm_ffn", up: "ffn.fc1", down: "ffn.fc2" }
+    let teller = ears.qwen.teller(g, b, "$s.decoder", "dec.blocks")?
+    let digits = if moss { g.numbers("$s.digit_tokens") } else { [] }
+    let before = if moss { g.numbers("$s.prompt_prefix_tokens") } else { ears.qwen.named(g, ["<s>", "[INST]", "[BEGIN_AUDIO]"])? }
+    let after = if moss { g.numbers("$s.prompt_suffix_tokens") } else { ears.qwen.named(g, ["[/INST]"])? }
+    for l in [digits.clone(), before.clone(), after.clone()] { for id in l { if id >= g.pieces.len() { fail ears.tensors.shape() } } }
+    if moss && digits.len() != 10 { fail ears.tensors.shape() }
+    Listener {
+        waves: ears.whisper.waves(),
+        bands: ears.fast.bands_of(bins, 400),
+        first: g.floats(b, "enc.conv.0", d, 3 * bins)?,
+        second: g.floats(b, "enc.conv.1", d, 3 * d)?,
+        places: g.vec(b, "enc.pos_emb.weight", FULL / 2 * d)?,
+        layers: ears.writer.blocks(g, b, "enc.blocks", "$s.encoder", names, d, g.setting("$s.encoder.ffn_dim", 32, 32768)?, false)?,
+        heads,
+        last: ears.fast.Norm.load(g, b, if moss { "enc.final_norm" } else { "enc.ln_post" }, d)?,
+        d,
+        up: g.linear(b, if moss { "adaptor.fc1" } else { "proj.linear_1" }, teller.d, JOIN * d)?,
+        down: g.linear(b, if moss { "adaptor.fc2" } else { "proj.linear_2" }, teller.d, teller.d)?,
+        even: if moss { [ears.fast.Norm.load(g, b, "adaptor.norm_out", teller.d)?] } else { [] },
+        names: g.pieces.clone(),
+        before,
+        after,
+        ends: ears.qwen.named(g, if moss { ["<|im_end|>", "<|endoftext|>"] } else { ["</s>", "</s>"] })?,
+        digits,
+        go: if moss { [] } else { ears.qwen.named(g, ["[TRANSCRIBE]"])? },
+        teller,
+    }
+}
+
+/// Samples for one row of Voxtral Realtime, 80 ms.
+const ROW: u64 = 1280
+/// Rows of silence it is given first, how many rows late it writes, and how many more it takes to end.
+const LEAD: u64 = 32
+const LATE: u64 = 30
+const TAIL: u64 = 11
+
+/// Each row of the sound is added to the piece written just before; at each row it writes a word, or nothing yet.
+pub struct Realtime {
+    waves: ears.linear.Packed,
+    bands: Vec<ears.fast.Band>,
+    first: ears.linear.Linear,
+    second: ears.linear.Linear,
+    ear: ears.teller.Teller,
+    up: ears.linear.Linear,
+    down: ears.linear.Linear,
+    teller: ears.teller.Teller,
+    names: Vec<str>,
+    begin: u64,
+    wait: u64,
+    end: u64,
+}
+
+pub fn Realtime.hear(m: Realtime, x: [f32]) -> ears.whisper.Said needs { std.tasks.Tasks } {
+    if x.len() < 1600 { return ears.whisper.Said { text: "", language: "" } }
+    let all = LEAD + (x.len() + ROW - 1) / ROW + LATE + TAIL
+    let sound = Vec.filled<f32>(all * ROW, 0.0)
+    ears.num.put(mut sound[LEAD * ROW..LEAD * ROW + x.len()], x)
+    let n = all * ROW / 160
+    let bins = m.bands.len()
+    let bands = Vec.filled<f32>(bins, 0.0)
+    // the loudest a sound may be is known beforehand: 1.5
+    for v in ears.whisper.loud(m.waves, m.bands, sound, n) { bands.push((v.max(-6.5) + 4.0) / 4.0) }
+    let d = m.ear.d
+    let y = m.first.apply(ears.vad.im2col(bands, n + 1, bins, n, 1), n)
+    ears.num.gelu(mut y)
+    let t = n / 2
+    let z = m.second.apply(ears.vad.im2col(y, n, d, t, 2), t)
+    ears.num.gelu(mut z)
+    let w = m.up.apply(m.ear.whole(z, t, 0), all)
+    ears.num.gelu(mut w)
+    let heard = m.down.apply(w, all)
+    let to = m.teller.d
+    let at = 1 + LEAD + LATE
+    let rows = heard[..at * to].to_vec()
+    ears.num.add(mut rows[..to], m.teller.row(m.begin))
+    let wait = m.teller.row(m.wait)
+    for i in 1..at { ears.num.add(mut rows[i * to..(i + 1) * to], wait) }
+    let desk = m.teller.sit([], 0)
+    let y = m.teller.feed(mut desk, rows, at)
+    let said: Vec<u64> = []
+    loop {
+        let id = ears.fast.best_of(m.teller.next(y))
+        if id == m.end { break }
+        // what is no word comes first among the pieces
+        if id >= 1000 { said.push(id) }
+        if at == all { break }
+        let row = m.teller.row(id)
+        ears.num.add(mut row, heard[at * to..(at + 1) * to])
+        y = m.teller.feed(mut desk, row, 1)
+        at += 1
+    }
+    ears.whisper.Said { text: ears.whisper.spelled(m.names, said), language: "" }
+}
+
+pub fn Realtime.load(g: ears.gguf.Gguf, b: [u8]) -> Realtime needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let s = "stt.voxtral_realtime"
+    let d = g.setting("$s.encoder.d_model", 32, 4096)?
+    let heads = g.setting("$s.encoder.n_heads", 1, 64)?
+    let e = g.setting("$s.encoder.head_dim", 8, 1024)?
+    let bins = g.setting("$s.encoder.num_mel_bins", 8, 512)?
+    if g.setting("$s.projector.downsample_factor", JOIN, JOIN)? != JOIN { fail ears.tensors.shape() }
+    let shape = ears.teller.Shape {
+        layers: g.setting("$s.encoder.n_layers", 1, 128)?,
+        d,
+        wide: g.setting("$s.encoder.ffn_dim", 32, 32768)?,
+        heads,
+        few: heads,
+        e,
+        words: heads * e,
+        turn: ears.teller.Turn { part: e, base: g.number("$s.encoder.rope_theta", 1000000.0), pairs: false },
+        least: g.number("$s.encoder.rms_norm_eps", 0.00001).to_f32(),
+        even: false,
+        late: false,
+    }
+    let names = ears.teller.Names { own_norm: "norm_attn", own: "attn", cross_norm: "", cross: "", out: "out", norm: "norm_ffn", up: ["ffn.gate", "ffn.up"], down: "ffn.down" }
+    // it writes nothing, so any table as wide does for its pieces
+    let ear = ears.teller.Teller.load(g, b, "enc.blocks", "enc.final_norm", "enc.blocks.0.attn.q", "", names, shape)?
+    ear.view = g.setting("$s.encoder.sliding_window", 1, 1 << 20)?
+    let teller = ears.qwen.teller(g, b, "$s.decoder", "dec.blocks")?
+    let to = teller.d
+    let few = g.setting("$s.time.ada_hidden", 1, 4096)?
+    let slow = g.vec(b, "dec.time_embed.inv_freq", to / 2)?
+    let late = Vec.filled<f32>(to, 0.0)
+    for j in 0..to / 2 {
+        let a = LATE.to_f64() * slow[j].to_f64()
+        late[j] = a.cos().to_f32()
+        late[to / 2 + j] = a.sin().to_f32()
+    }
+    for l in 0..g.setting("$s.decoder.n_layers", 1, 128)? {
+        let a = g.linear(b, "dec.blocks.$l.ada.linear_1", few, to)?.apply_one(late)
+        ears.num.gelu(mut a)
+        teller.lean(l, g.linear(b, "dec.blocks.$l.ada.linear_2", to, few)?.apply_one(a))
+    }
+    let wait = g.setting("$s.streaming_pad_token_id", 0, 999)?
+    Realtime {
+        waves: ears.whisper.waves(),
+        bands: ears.fast.bands_of(bins, 400),
+        first: g.floats(b, "enc.conv.0", d, 3 * bins)?,
+        second: g.floats(b, "enc.conv.1", d, 3 * d)?,
+        ear,
+        up: g.linear(b, "proj.linear_1", to, JOIN * d)?,
+        down: g.linear(b, "proj.linear_2", to, to)?,
+        teller,
+        names: g.pieces.clone(),
+        begin: ears.qwen.named(g, ["<s>"])?[0],
+        wait,
+        end: ears.qwen.named(g, ["</s>"])?[0],
+    }
+}
