@@ -2,8 +2,8 @@
 
 A model is one file that you choose and download. blood-stt tells by itself what it is. Every model below was run here
 with the file named, on sentences of [FLEURS](https://huggingface.co/datasets/google/fleurs) in one of its languages.
-Where [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) reads the same file, the words were compared
-with its own. The models that are not in the [README](README.md) run on the processor only.
+For each engine that [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) has too, the words were compared
+with its own on the same file. The families that are not in the [README](README.md) run on the processor only.
 
 Read the licence of a model before you ship it: some do not allow selling.
 
@@ -32,7 +32,7 @@ Unless said otherwise, the files are those of [handy-computer](https://huggingfa
 | Fun-ASR | Nano, MLT Nano | FunAudioLLM | Mandarin, English, Japanese; 31 for MLT | FunASR Model License |
 | Granite Speech | 4.0 1B, 4.1 2B, 4.1 2B Plus, 4.1 2B NAR, 5.0 470M TurboCTC (Apache-2.0) and its variant TurboCTC-nc (not for sale: CC BY-NC-SA 4.0) | IBM | 6; English for 5.0 | as said |
 | MedASR | one, for doctors | Google | English | Health AI Developer Foundations |
-| Parakeet, in files of CrispASR | [TDT-CTC 0.6B Japanese](https://huggingface.co/cstr/parakeet-tdt-0.6b-ja-GGUF), [Phonon-2](https://huggingface.co/cstr/phonon2-GGUF), [Redux](https://huggingface.co/cstr/parakeet-redux-GGUF) | NVIDIA, Phonon, Moondream | Japanese; English; 25 European ones | CC BY 4.0 |
+| Parakeet, in files of CrispASR | [TDT-CTC 0.6B Japanese](https://huggingface.co/cstr/parakeet-tdt-0.6b-ja-GGUF), [Phonon-2](https://huggingface.co/cstr/phonon2-GGUF), [Redux](https://huggingface.co/cstr/parakeet-redux-GGUF) | NVIDIA, Fermion Research, Moondream | Japanese; English; 25 European ones | CC BY 4.0 |
 | MOSS Transcribe Diarize | one; the words only, not who says them | OpenMOSS | Mandarin, English | Apache-2.0 |
 | Voxtral | Mini 3B, Mini 4B Realtime | Mistral | 8; 13 for Realtime | Apache-2.0 |
 
