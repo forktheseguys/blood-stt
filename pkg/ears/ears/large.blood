@@ -216,15 +216,15 @@ fn Large.said_biased(m: Large, x: [f32], speech: [bool], hotwords: [str]) -> Vec
 /// The words from frame `a` to `b`.
 fn Large.piece_biased(m: Large, x: [f32], a: u64, b: u64, last: u64, hotwords: [str]) -> Vec<ears.text.Word> needs { ears.card.Cards, std.tasks.Tasks } {
     // the model is used where it is: a `let` of it would copy it all
-    if m.kind is .Fast(f) { timed_biased(f, m.beam, m.lm, m.spm, m.lm_weight, m.lm_bonus, x, a, b, last, hotwords) } else { m.written_biased(x, a, b, hotwords) }
+    if m.kind is .Fast(f) { timed_biased(f, m.language, m.beam, m.lm, m.spm, m.lm_weight, m.lm_bonus, x, a, b, last, hotwords) } else { m.written_biased(x, a, b, hotwords) }
 }
 
 /// With a model that says when. A word belongs where it starts.
-fn timed_biased(m: ears.fast.Fast, beam: u64, lm: [ears.tlm.Tlm], spm: [ears.tlm.Spm], lm_weight: f32, lm_bonus: f32, x: [f32], a: u64, b: u64, last: u64, hotwords: [str]) -> Vec<ears.text.Word> needs { ears.card.Cards, std.tasks.Tasks } {
+fn timed_biased(m: ears.fast.Fast, language: str, beam: u64, lm: [ears.tlm.Tlm], spm: [ears.tlm.Spm], lm_weight: f32, lm_bonus: f32, x: [f32], a: u64, b: u64, last: u64, hotwords: [str]) -> Vec<ears.text.Word> needs { ears.card.Cards, std.tasks.Tasks } {
     let to = std.num.min(b + AFTER, x.len() / FRAME)
     let sound = Vec.filled<f32>(HUSH * FRAME, 0.0)
     ears.num.append(mut sound, x[a * FRAME..to * FRAME])
-    let heard = if beam > 1 { m.hear_beam_lm(sound, beam, lm, spm, lm_weight, lm_bonus) } else { m.hear_biased(sound, hotwords) }
+    let heard = if beam > 1 { m.hear_beam_lm(sound, beam, lm, spm, lm_weight, lm_bonus) } else { m.hear_biased(sound, hotwords, language) }
     for i in 0..heard.len() { heard[i].frame = std.num.max(a + heard[i].frame * 2, HUSH) - HUSH }
     let out: Vec<ears.text.Word> = []
     for w in ears.text.all_words(m.pieces, heard, 0.0) {

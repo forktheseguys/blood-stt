@@ -5,7 +5,8 @@ namespace ears.canary
 /// The most pieces it writes for one hearing.
 const MOST: u64 = 448
 
-struct Pen { embed: ears.gguf.Rows, places: Vec<f32>, norm: ears.fast.Norm, writer: ears.writer.Writer, out: ears.linear.Linear }
+/// `bridge`: from the encoder's rows to those of a writer of another size, one or none.
+struct Pen { bridge: Vec<ears.linear.Linear>, embed: ears.gguf.Rows, places: Vec<f32>, norm: ears.fast.Norm, writer: ears.writer.Writer, out: ears.linear.Linear }
 
 pub struct Canary {
     ear: ears.fast.Ear,
@@ -44,6 +45,7 @@ pub fn Canary.hear(m: Canary, x: [f32], language: str) -> str needs { ears.card.
         return if all.len() > 0 { all[0].clone() } else { "" }
     }
     let (rows, t) = m.ear.hear(x)
+    for l in m.pen[0].bridge { rows = l.apply(rows, t) }
     let desk = m.pen[0].writer.sit(rows, t)
     let y: Vec<f32> = []
     let at: u64 = 0
@@ -98,7 +100,8 @@ fn Canary.spell(m: Canary, said: [u64]) -> str {
 pub fn Canary.load(g: ears.gguf.Gguf, b: [u8]) -> Canary needs { ears.card.Cards, std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let ear = ears.fast.Ear.load(g, b, "stt.canary.encoder")?
     let d = g.setting("stt.canary.decoder.d_model", 32, 4096)?
-    if d != ear.d || g.word("stt.canary.tokenizer.prompt_format", "") != "canary2" || g.word("stt.canary.decoder.activation", "relu") != "relu" {
+    let bridged = g.has("enc.proj.weight")
+    if d != ear.d && !bridged || g.word("stt.canary.tokenizer.prompt_format", "") != "canary2" || g.word("stt.canary.decoder.activation", "relu") != "relu" {
         fail ears.tensors.Wrong { why: "model file: not a Canary known here" }
     }
     let all = g.setting("stt.canary.decoder.vocab_size", 100, 1 << 20)?
@@ -108,6 +111,7 @@ pub fn Canary.load(g: ears.gguf.Gguf, b: [u8]) -> Canary needs { ears.card.Cards
     let pen: Vec<Pen> = []
     if ear.card.len() == 0 {
         pen.push(Pen {
+            bridge: if bridged { [g.linear(b, "enc.proj", d, ear.d)?] } else { [] },
             embed: g.rows(b, "dec.embed.token.weight", all, d)?,
             places: g.vec(b, "dec.embed.pos_enc", places * d)?,
             norm: ears.fast.Norm.load(g, b, "dec.embed.norm", d)?,

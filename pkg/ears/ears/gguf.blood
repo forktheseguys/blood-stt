@@ -8,6 +8,8 @@ pub struct Gguf {
     num: Map<str, f64>,
     text: Map<str, str>,
     pub lists: Map<str, Vec<u64>>,
+    /// The short lists of texts: not the pieces, nor how they are put together.
+    words: Map<str, Vec<str>>,
     pub pieces: Vec<str>,
     /// Where the weights start in the file.
     data: u64,
@@ -107,13 +109,14 @@ fn size(kind: u64) -> u64 fails { ears.tensors.Wrong } {
     if kind <= 1 || kind == 7 { 1 } else if kind == 2 || kind == 3 { 2 } else if kind <= 6 { 4 } else if kind >= 10 && kind <= 12 { 8 } else { fail bad() }
 }
 
-/// A whole number of 1 or 4 bytes; none for the other kinds.
+/// A number of 1 or 4 bytes; none for the other kinds.
 fn number(b: [u8], at: u64, kind: u64) -> Option<f64> {
     if kind == 4 { return .Some(ears.tensors.u32_at(b, at).to_f64()) }
     if kind == 5 {
         let v = ears.tensors.u32_at(b, at).to_f64()
         return .Some(if v >= 2147483648.0 { v - 4294967296.0 } else { v })
     }
+    if kind == 6 { return .Some(ears.tensors.f32_at(b, at).to_f64()) }
     if kind == 7 { return .Some(b[at].to_f64()) }
     .None
 }
@@ -129,6 +132,7 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
     let num = Map.new<str, f64>()
     let texts = Map.new<str, str>()
     let lists = Map.new<str, Vec<u64>>()
+    let words = Map.new<str, Vec<str>>()
     let pieces = Vec.new<str>()
     for _ in 0..settings {
         let k = usual(text(b, mut r)?)
@@ -139,10 +143,12 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
             let of = r.word(b)?
             let n = long(b, mut r)?
             if of == TEXT {
+                let few: Vec<str> = []
                 for _ in 0..n {
                     let s = text(b, mut r)?
-                    if k == "tokenizer.ggml.tokens" { pieces.push(s) }
+                    if k == "tokenizer.ggml.tokens" { pieces.push(s) } else if n <= 1024 { few.push(s) }
                 }
+                if few.len() > 0 { words.insert(k, few) }
             } else {
                 let at = r.take(b, n * size(of)?)?
                 if of == 4 || of == 5 {
@@ -171,7 +177,7 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
         let kind = r.word(b)?
         t.insert(k, Tensor { n, cols, kind, at: long(b, mut r)? })
     }
-    Gguf { t, num, text: texts, lists, pieces, data: (r.at + 31) / 32 * 32, path: "", isa: ears.linear.detect_isa() }
+    Gguf { t, num, text: texts, lists, words, pieces, data: (r.at + 31) / 32 * 32, path: "", isa: ears.linear.detect_isa() }
 }
 
 pub fn Gguf.has(g: Gguf, k: str) -> bool { g.t.contains(k) }
@@ -187,6 +193,10 @@ pub fn Gguf.number(g: Gguf, k: str, other: f64) -> f64 { g.num.get(k) ?? other }
 
 /// A text of the settings, or `other` without it.
 pub fn Gguf.word(g: Gguf, k: str, other: str) -> str { g.text.get(k) ?? other.clone() }
+
+/// A list of texts of the settings, or of whole numbers; empty without it.
+pub fn Gguf.list(g: Gguf, k: str) -> Vec<str> { g.words.get(k) ?? Vec.new() }
+pub fn Gguf.numbers(g: Gguf, k: str) -> Vec<u64> { g.lists.get(k) ?? Vec.new() }
 
 /// A whole number of the settings, between `lo` and `hi`.
 pub fn Gguf.setting(g: Gguf, k: str, lo: u64, hi: u64) -> u64 fails { ears.tensors.Wrong } {
