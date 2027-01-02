@@ -16,7 +16,7 @@ struct Mel {
 pub struct Fbank {
     window: Vec<f32>,
     mel: Vec<Mel>,
-    /// cos and sin of -2 pi k / 512, one after the other.
+    /// What `turns` gives.
     turn: Vec<f32>,
 }
 
@@ -50,13 +50,15 @@ pub fn Fbank.new() -> Fbank {
     Fbank { window, mel, turn: turns() }
 }
 
-/// cos and sin of -2 pi k / 512, for `fft`.
+/// The turns of each step of `fft`, which joins pieces of `half` points two by two: from place 2 `half` on, the cosines
+/// of -pi k / `half`, then the sines.
 pub fn turns() -> Vec<f32> {
-    let turn = Vec.new<f32>()
-    for k in 0..FFT / 2 {
-        let a = -2.0 * PI * k.to_f64() / FFT.to_f64()
-        turn.push(a.cos().to_f32())
-        turn.push(a.sin().to_f32())
+    let turn = Vec.filled<f32>(2, 0.0)
+    let half: u64 = 1
+    while half < FFT {
+        for k in 0..half { turn.push((-PI * k.to_f64() / half.to_f64()).cos().to_f32()) }
+        for k in 0..half { turn.push((-PI * k.to_f64() / half.to_f64()).sin().to_f32()) }
+        half *= 2
     }
     turn
 }
@@ -110,7 +112,7 @@ pub fn Fbank.frames(fb: Fbank, x: [f32], off: u64, lo: u64, hi: u64) -> Vec<f32>
     out
 }
 
-/// In place, on 512 points.
+/// In place, on 512 points. `turn`: what `turns` gives.
 pub fn fft(turn: [f32], mut re: [f32; 512], mut im: [f32; 512]) {
     let j: u64 = 0
     for i in 1..FFT {
@@ -128,26 +130,47 @@ pub fn fft(turn: [f32], mut re: [f32; 512], mut im: [f32; 512]) {
             im[j] = b
         }
     }
-    let len: u64 = 2
-    while len <= FFT {
-        let step = FFT / len
+    let half: u64 = 1
+    while half < 8 {
+        let c = turn[2 * half..3 * half]
+        let d = turn[3 * half..4 * half]
         let s: u64 = 0
         while s < FFT {
-            for k in 0..len / 2 {
-                let c = turn[2 * k * step]
-                let d = turn[2 * k * step + 1]
-                let a = s + k
-                let b = a + len / 2
-                let xr = re[b] * c - im[b] * d
-                let xi = re[b] * d + im[b] * c
+            for k in 0..half {
+                let (a, b) = (s + k, s + k + half)
+                let xr = re[b] * c[k] - im[b] * d[k]
+                let xi = re[b] * d[k] + im[b] * c[k]
                 re[b] = re[a] - xr
                 im[b] = im[a] - xi
                 re[a] += xr
                 im[a] += xi
             }
-            s += len
+            s += 2 * half
         }
-        len = len * 2
+        half *= 2
+    }
+    while half < FFT {
+        let c = turn[2 * half..3 * half]
+        let d = turn[3 * half..4 * half]
+        let s: u64 = 0
+        while s < FFT {
+            let k: u64 = 0
+            while k < half {
+                let (a, b) = (s + k, s + k + half)
+                let (ck, dk) = (std.simd.f32x8.load_slice(c, k), std.simd.f32x8.load_slice(d, k))
+                let (rb, ib) = (std.simd.f32x8.load_slice(re, b), std.simd.f32x8.load_slice(im, b))
+                let (ra, ia) = (std.simd.f32x8.load_slice(re, a), std.simd.f32x8.load_slice(im, a))
+                let xr = rb * ck - ib * dk
+                let xi = rb * dk + ib * ck
+                (ra - xr).store_slice(mut re, b)
+                (ia - xi).store_slice(mut im, b)
+                (ra + xr).store_slice(mut re, a)
+                (ia + xi).store_slice(mut im, a)
+                k += 8
+            }
+            s += 2 * half
+        }
+        half *= 2
     }
 }
 
