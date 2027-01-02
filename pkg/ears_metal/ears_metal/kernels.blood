@@ -416,13 +416,13 @@ void flow(constant Job& p, device const float* a, device const float* b, device 
     a += head + e;
     b += head + r;
     s += head + e;
-    simdgroup_matrix<half, 8, 8> looks[R * E];
+    simdgroup_matrix<float, 8, 8> looks[R * E];
     simdgroup_matrix<float, 8, 8> takes[R * E];
     float top[R], sum[R];
     for (uint x = 0; x < R; x++) {
         device const float* row = a + min(t0 + 8 * x, p.t - 1) * p.b_row;
         for (uint z = 0; z < E; z++) {
-            pair(looks[x * E + z], half2(half(row[8 * z] * p.by), half(row[8 * z + 1] * p.by)));
+            pair(looks[x * E + z], vec<float, 2>(row[8 * z] * p.by, row[8 * z + 1] * p.by));
             takes[x * E + z] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
         top[x] = -1e30f;
@@ -477,6 +477,7 @@ void flow(constant Job& p, device const float* a, device const float* b, device 
     }
 }
 kernel void flow_slim(ARGS) { flow<2, 8>(p, (device const float*)a, b, c, s, g, i); }
+kernel void flow_middle(ARGS) { flow<1, 12>(p, (device const float*)a, b, c, s, g, i); }
 kernel void flow_wide(ARGS) { flow<1, 16>(p, (device const float*)a, b, c, s, g, i); }
 
 // What writes: 16 numbers a row (`Row` in ears/card.blood), then the pieces it chose, 8 rows a step.
