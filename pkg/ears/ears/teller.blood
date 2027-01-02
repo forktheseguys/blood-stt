@@ -311,7 +311,7 @@ pub fn pieces_of(names: [str], text: str) -> Vec<u64> {
     while i < all.len() {
         let to = std.num.min(all.len(), i + 24)
         while to > i {
-            let s = std.text.join(all[i..to], "")
+            let s = std.text.join(all[i..to].to_vec(), "")
             let id = known.get(s) catch { _ => { to -= 1; continue } }
             out.push(id)
             break

@@ -3,14 +3,16 @@ namespace ears.more
 
 pub enum More {
     Moonshine(ears.moonshine.Moonshine)
+    Qwen(ears.qwen.Qwen)
 }
 
 /// Is the model of this name here?
-pub fn known(name: str) -> bool { name == "moonshine" }
+pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" }
 
 pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let name = g.word("general.architecture", "")
     if name == "moonshine" { return .Moonshine(ears.moonshine.Moonshine.load(g, b)?) }
+    if name == "qwen3_asr" { return .Qwen(ears.qwen.Qwen.load(g, b)?) }
     fail ears.tensors.Wrong { why: "model file: $name is not a model known here" }
 }
 
@@ -18,5 +20,6 @@ pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } f
 pub fn More.hear(m: More, x: [f32], language: str) -> ears.whisper.Said needs { std.tasks.Tasks } {
     match m {
         .Moonshine(k) => ears.whisper.Said { text: k.hear(x), language: "" }
+        .Qwen(k) => k.hear(x, language)
     }
 }
