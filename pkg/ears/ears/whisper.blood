@@ -208,8 +208,13 @@ fn Whisper.spell(m: Whisper, said: [u64]) -> str {
     std.text.show(std.text.from_utf8_lossy(out).trim())
 }
 
-/// How many languages there are from piece `first` on: two or three letters between bars.
+/// The pieces of the English models; those of more languages have one more at least.
+const ENGLISH: u64 = 51864
+
+/// How many languages there are from piece `first` on: two or three letters between bars. None for the English models:
+/// they may have the names too, but told one of them they leave whole sentences out.
 pub fn tongues(g: ears.gguf.Gguf, first: u64, all: u64) -> u64 {
+    if all <= ENGLISH { return 0 }
     let n: u64 = 0
     while first + n < std.num.min(all, g.pieces.len()) && g.pieces[first + n].len() <= 7 && g.pieces[first + n].starts_with("<|") { n += 1 }
     n
@@ -286,4 +291,11 @@ pub fn Whisper.load(g: ears.gguf.Gguf, b: [u8]) -> Whisper needs { ears.card.Car
         tongues,
         task,
     }
+}
+
+test "an English model has no languages, whatever its pieces are called" {
+    let pieces = ["word", "<|endoftext|>", "<|startoftranscript|>", "<|en|>", "<|zh|>", "<|yue|>", "<|translate|>"]
+    let g = ears.gguf.Gguf { t: Map.new<str, ears.gguf.Tensor>(), num: Map.new<str, f64>(), text: Map.new<str, str>(), lists: Map.new<str, Vec<u64>>(), pieces: pieces.to_vec(), data: 0, path: "", isa: ears.linear.detect_isa() }
+    assert tongues(g, 3, 51864) == 0
+    assert tongues(g, 3, 51865) == 3
 }
