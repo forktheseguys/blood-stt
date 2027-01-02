@@ -232,7 +232,8 @@ fn found(g: ears.gguf.Gguf, b: [u8], k: str, n: Names, d: u64, wide: u64, relu: 
 /// Layers `k`.0, `k`.1 and so on, whose settings start with `s`.
 pub fn blocks(g: ears.gguf.Gguf, b: [u8], k: str, s: str, n: Names, d: u64, wide: u64, relu: bool) -> Vec<Block> needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let which: Vec<str> = []
-    for l in 0..g.setting("$s.n_layers", 1, 128)? { which.push("$k.$l") }
+    let many = if g.number("$s.n_blocks", 0.0) != 0.0 { "n_blocks" } else { "n_layers" }
+    for l in 0..g.setting("$s.$many", 1, 128)? { which.push("$k.$l") }
     let read = std.tasks.par_map_dynamic(which, 1) { k => found(g, b, k, n, d, wide, relu) }
     let out: Vec<Block> = []
     for i in 0..read.len() {

@@ -119,5 +119,5 @@ pub fn parse(b: [u8]) -> ears.gguf.Gguf fails { ears.tensors.Wrong } {
         if run == 0 || cols % run != 0 { fail ears.tensors.Wrong { why: "model file: $k has weights of a kind not known here" } }
         t.insert(k, ears.gguf.Tensor { n, cols, kind, at: r.take(b, n / run * bytes)? })
     }
-    ears.gguf.Gguf { t, num, text, lists, pieces, data: 0, path: "", isa: ears.linear.detect_isa() }
+    ears.gguf.Gguf { t, num, text, lists, words: Map.new<str, Vec<str>>(), pieces, data: 0, path: "", isa: ears.linear.detect_isa() }
 }

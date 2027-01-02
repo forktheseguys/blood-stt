@@ -1,0 +1,371 @@
+//! What writes words one piece after the other in the newer models: layers that look at what was written, turned
+//! by its place, and sometimes at the sound. The sound may also come first, as if it were written.
+namespace ears.teller
+
+/// How rows are brought to one size: around their mean (`even`), or as they are.
+pub struct Level { pub w: Vec<f32>, pub least: f32, pub even: bool }
+
+pub fn Level.run(s: Level, mut y: [f32]) {
+    if !s.even { ears.parts.sized(mut y, s.w, s.least); return }
+    let d = s.w.len()
+    for i in 0..y.len() / d {
+        let r = i * d
+        let mean = ears.num.total(y[r..r + d]) / d.to_f32()
+        for j in r..r + d { y[j] -= mean }
+    }
+    ears.parts.sized(mut y, s.w, s.least)
+}
+
+pub fn Level.load(g: ears.gguf.Gguf, b: [u8], k: str, d: u64, least: f32, even: bool) -> Level fails { ears.tensors.Wrong } {
+    Level { w: g.vec(b, "$k.weight", d)?, least, even }
+}
+
+/// How places turn the rows: the first `part` values of each head, `base` places for the slowest, two values side by
+/// side (`pairs`) or half a part away.
+@derive(Copy)
+pub struct Turn { pub part: u64, pub base: f64, pub pairs: bool }
+
+/// `by`: one row of `ears.fast.turns`. Each head of e values of `x`.
+pub fn Turn.run(s: Turn, mut x: [f32], e: u64, by: [f32]) {
+    let half = s.part / 2
+    for h in 0..x.len() / e {
+        if !s.pairs { ears.fast.turn(mut x[h * e..h * e + s.part], by); continue }
+        for j in 0..half {
+            let at = h * e + 2 * j
+            let (a, b) = (x[at], x[at + 1])
+            x[at] = a * by[j] - b * by[half + j]
+            x[at + 1] = b * by[j] + a * by[half + j]
+        }
+    }
+}
+
+struct Look { norm: Level, q: ears.linear.Linear, k: ears.linear.Linear, v: ears.linear.Linear, out: ears.linear.Linear, sized: Vec<(Level, Level)> }
+
+/// `late`: the second half of what `up` gives says how much of the first goes on, rather than the other way round.
+struct Block { own: Look, cross: Vec<Look>, norm: Level, up: ears.linear.Linear, down: ears.linear.Linear, late: bool }
+
+pub struct Teller {
+    blocks: Vec<Block>,
+    last: Level,
+    /// Each piece of words, to look up and, when `out` is empty, to choose from.
+    pieces: ears.linear.Linear,
+    out: Vec<ears.linear.Linear>,
+    pub d: u64,
+    heads: u64,
+    few: u64,
+    e: u64,
+    turn: Turn,
+    /// What pieces are multiplied by, what each step adds, and how sharp looks are (0: as usual).
+    pub grow: f32,
+    pub adds: f32,
+    pub sharp: f32,
+    /// Does a row look at what comes after it too?
+    pub both: bool,
+    /// How many rows, itself included, a row of a whole sound looks at (0: all of those before).
+    pub view: u64,
+}
+
+/// What a layer knows: for each head, the keys and values of what was written; those of the sound.
+struct Seen { k: Vec<Vec<f32>>, v: Vec<Vec<f32>>, sound: Vec<(ears.linear.Packed, ears.linear.Packed)> }
+
+pub struct Desk { seen: Vec<Seen>, at: u64 }
+
+/// How a file names the parts.
+pub struct Names { pub own_norm: str, pub own: str, pub cross_norm: str, pub cross: str, pub out: str, pub norm: str, pub up: Vec<str>, pub down: str }
+
+/// Before anything is written. `rows`: what the sound became, when the layers look at it.
+pub fn Teller.sit(m: Teller, rows: [f32], t: u64) -> Desk needs { std.tasks.Tasks } {
+    let seen: Vec<Seen> = []
+    for s in m.blocks {
+        let sound: Vec<(ears.linear.Packed, ears.linear.Packed)> = []
+        for c in s.cross {
+            let (k, v) = (c.k.apply(rows, t), c.v.apply(rows, t))
+            let w = m.few * m.e
+            for h in 0..m.few { sound.push((ears.linear.Packed.from_rows_at(k, w, h * m.e, t, m.e), ears.linear.Packed.from_cols_at(v, w, h * m.e, t, m.e))) }
+        }
+        let (k, v): (Vec<Vec<f32>>, Vec<Vec<f32>>) = ([], [])
+        for _ in 0..m.few {
+            k.push(Vec.new())
+            v.push(Vec.new())
+        }
+        seen.push(Seen { k, v, sound })
+    }
+    Desk { seen, at: 0 }
+}
+
+/// The row of piece `id`.
+pub fn Teller.row(m: Teller, id: u64) -> Vec<f32> {
+    let x = if m.pieces.w is .Int(q) { q.row(id) } else { Vec.filled<f32>(m.d, 0.0) }
+    if m.grow != 1.0 { ears.num.scale(mut x, m.grow) }
+    x
+}
+
+fn Look.own(s: Look, m: Teller, x: [f32], n: u64, by: [f32], mut seen: Seen) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let (q, k, v) = if n == 1 { (s.q.apply_one(y), s.k.apply_one(y), s.v.apply_one(y)) } else { (s.q.apply(y, n), s.k.apply(y, n), s.v.apply(y, n)) }
+    for z in s.sized {
+        z.0.run(mut q)
+        z.1.run(mut k)
+    }
+    let (e, heads, few) = (m.e, m.heads, m.few)
+    let part = m.turn.part
+    for i in 0..n {
+        m.turn.run(mut q[i * heads * e..(i + 1) * heads * e], e, by[i * part..(i + 1) * part])
+        m.turn.run(mut k[i * few * e..(i + 1) * few * e], e, by[i * part..(i + 1) * part])
+        for h in 0..few {
+            ears.num.append(mut seen.k[h], k[(i * few + h) * e..(i * few + h + 1) * e])
+            ears.num.append(mut seen.v[h], v[(i * few + h) * e..(i * few + h + 1) * e])
+        }
+    }
+    let all = seen.k[0].len() / e
+    let less = if m.sharp > 0.0 { m.sharp } else { 1.0 / e.to_f32().sqrt() }
+    let out = Vec.filled<f32>(heads * n * e, 0.0)
+    let b = ears.par.block(heads, 2 * heads * n * all * e)
+    let (keys, vals) = (seen.k[..], seen.v[..])
+    std.tasks.par_for_chunks_mut(mut out, b * n * e, { c: u64, mut o: [f32] => { for z in 0..o.len() / (n * e) {
+        let h = c * b + z
+        let of = h * few / heads
+        if n == 1 {
+            let ask = q[h * e..(h + 1) * e]
+            let a = Vec.with_capacity<f32>(all)
+            for i in 0..all { a.push(less * ears.num.dot(ask, keys[of][i * e..(i + 1) * e])) }
+            ears.num.softmax(mut a)
+            for i in 0..all { ears.num.axpy1(mut o[z * e..(z + 1) * e], a[i], vals[of][i * e..(i + 1) * e]) }
+            continue
+        }
+        let k = ears.linear.Packed.from_rows_at(keys[of], e, 0, all, e)
+        let v = ears.linear.Packed.from_cols_at(vals[of], e, 0, all, e)
+        let i: u64 = 0
+        while i < n {
+            let r = std.num.min(n - i, 32)
+            let ask = Vec.with_capacity<f32>(r * e)
+            for j in i..i + r { ears.num.append(mut ask, q[(j * heads + h) * e..(j * heads + h + 1) * e]) }
+            ears.num.scale(mut ask, less)
+            let a = k.times(ask, r, [])
+            for j in 0..r {
+                // not what comes after it
+                let to = if m.both { all } else { all - n + i + j + 1 }
+                let from = if m.view > 0 && to > m.view { to - m.view } else { 0 }
+                for p in j * all..j * all + from { a[p] = 0.0 }
+                ears.num.softmax(mut a[j * all + from..j * all + to])
+                for p in j * all + to..(j + 1) * all { a[p] = 0.0 }
+            }
+            v.run(a, r, [], mut o[(z * n + i) * e..(z * n + i + r) * e])
+            i += r
+        }
+    } } })
+    if n == 1 { return s.out.apply_one(out) }
+    let rows = Vec.with_capacity<f32>(out.len())
+    for i in 0..n { for h in 0..heads { ears.num.append(mut rows, out[(h * n + i) * e..(h * n + i + 1) * e]) } }
+    s.out.apply(rows, n)
+}
+
+/// What the layer takes from the sound, for one row.
+fn Look.over(s: Look, m: Teller, x: [f32], seen: Seen) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let q = s.q.apply_one(y)
+    let e = m.e
+    ears.num.scale(mut q, 1.0 / e.to_f32().sqrt())
+    let out = Vec.with_capacity<f32>(q.len())
+    for h in 0..m.heads {
+        let of = h * m.few / m.heads
+        let a = seen.sound[of].0.times(q[h * e..(h + 1) * e], 1, [])
+        ears.num.softmax(mut a)
+        ears.num.append(mut out, seen.sound[of].1.times(a, 1, []))
+    }
+    s.out.apply_one(out)
+}
+
+/// What `up` gave, one half times the other bent.
+fn Block.gated(s: Block, z: [f32], n: u64) -> Vec<f32> {
+    if !s.late { return ears.fast.gated(z, n) }
+    let y = Vec.with_capacity<f32>(z.len())
+    for i in 0..z.len() / (2 * n) {
+        ears.num.append(mut y, z[(2 * i + 1) * n..(2 * i + 2) * n])
+        ears.num.append(mut y, z[2 * i * n..(2 * i + 1) * n])
+    }
+    ears.fast.gated(y, n)
+}
+
+/// `rows`: the next `n`, one after the other. Gives what the last one becomes.
+pub fn Teller.feed(m: Teller, mut desk: Desk, rows: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = m.pass(mut desk, rows, n)[(n - 1) * m.d..].to_vec()
+    m.last.run(mut y)
+    y
+}
+
+/// What `n` rows that are all there is become, from row `from` on.
+pub fn Teller.whole(m: Teller, rows: [f32], n: u64, from: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let desk = m.sit([], 0)
+    let y = m.pass(mut desk, rows, n)[from * m.d..].to_vec()
+    m.last.run(mut y)
+    y
+}
+
+/// What the next `n` rows become, before the last norm.
+fn Teller.pass(m: Teller, mut desk: Desk, rows: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = m.d
+    let x = rows.to_vec()
+    let by = ears.fast.turns(desk.at, n, m.turn.part, m.turn.base)
+    desk.at += n
+    for l in 0..m.blocks.len() {
+        let s = m.blocks[l]
+        let y = s.own.own(m, x, n, by, mut desk.seen[l])
+        ears.num.axpy1(mut x, m.adds, y)
+        for c in s.cross {
+            for i in 0..n {
+                let y = c.over(m, x[i * d..(i + 1) * d], desk.seen[l])
+                ears.num.axpy1(mut x[i * d..(i + 1) * d], m.adds, y)
+            }
+        }
+        if n == 1 {
+            let y = x.clone()
+            s.norm.run(mut y)
+            ears.num.axpy1(mut x, m.adds, s.down.apply_one(s.gated(s.up.apply_one(y), s.down.k())))
+            continue
+        }
+        let b = ears.par.block(n, 2 * n * d * s.up.n())
+        std.tasks.par_for_chunks_mut(mut x, b * d, { _: u64, mut o: [f32] => {
+            let r = o.len() / d
+            let y = o.to_vec()
+            s.norm.run(mut y)
+            ears.num.axpy1(mut o, m.adds, s.down.here(s.gated(s.up.here(y, r), s.down.k()), r))
+        } })
+    }
+    x
+}
+
+/// What goes through the second half of layer `l` is made larger by 1 + `by`.
+pub fn Teller.lean(mut m: Teller, l: u64, by: [f32]) {
+    for j in 0..m.d { m.blocks[l].norm.w[j] *= 1.0 + by[j] }
+}
+
+/// How likely each piece is, for each of `n` rows.
+pub fn Teller.each(m: Teller, y: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if m.out.len() > 0 { m.out[0].apply(y, n) } else { m.pieces.apply(y, n) }
+}
+
+/// How likely each piece is to come next.
+pub fn Teller.next(m: Teller, y: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    if m.out.len() > 0 { m.out[0].apply_one(y) } else { m.pieces.apply_one(y) }
+}
+
+/// The likeliest pieces after the row `y`, up to one of `ends`, or `most` of them.
+pub fn Teller.write(m: Teller, mut desk: Desk, y: [f32], ends: [u64], most: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let said: Vec<u64> = []
+    let y = y.to_vec()
+    while said.len() < most && !ears.writer.looping(said) {
+        let id = ears.fast.best_of(m.next(y))
+        let over = false
+        for e in ends { over = over || id == e }
+        if over { break }
+        said.push(id)
+        y = m.feed(mut desk, m.row(id), 1)
+    }
+    ears.writer.unlooped(said)
+}
+
+/// What the numbers of a file say of a teller.
+pub struct Shape { pub layers: u64, pub d: u64, pub wide: u64, pub heads: u64, pub few: u64, pub e: u64, pub words: u64, pub turn: Turn, pub least: f32, pub even: bool, pub late: bool }
+
+fn Look.load(g: ears.gguf.Gguf, b: [u8], norm: str, k: str, end: str, s: Shape) -> Look fails { ears.tensors.Wrong } {
+    Look {
+        norm: Level.load(g, b, norm, s.d, s.least, s.even)?,
+        q: g.linear(b, "$k.q", s.heads * s.e, s.d)?,
+        k: g.linear(b, "$k.k", s.few * s.e, s.d)?,
+        v: g.linear(b, "$k.v", s.few * s.e, s.d)?,
+        out: g.linear(b, "$k.$end", s.d, s.heads * s.e)?,
+        sized: if g.has("$k.q_norm.weight") { [(Level.load(g, b, "$k.q_norm", s.e, s.least, false)?, Level.load(g, b, "$k.k_norm", s.e, s.least, false)?)] } else { [] },
+    }
+}
+
+fn Block.load(g: ears.gguf.Gguf, b: [u8], k: str, n: Names, s: Shape) -> Block fails { ears.tensors.Wrong } {
+    let ups: Vec<str> = []
+    for u in n.up { ups.push("$k.$u") }
+    Block {
+        own: Look.load(g, b, "$k.${n.own_norm}", "$k.${n.own}", n.out, s)?,
+        cross: if n.cross == "" { [] } else { [Look.load(g, b, "$k.${n.cross_norm}", "$k.${n.cross}", n.out, s)?] },
+        norm: Level.load(g, b, "$k.${n.norm}", s.d, s.least, s.even)?,
+        up: g.linears(b, ups, 2 * s.wide / ups.len(), s.d)?,
+        down: g.linear(b, "$k.${n.down}", s.d, s.wide)?,
+        late: s.late,
+    }
+}
+
+struct Found { block: Vec<Block>, wrong: str }
+
+fn found(g: ears.gguf.Gguf, b: [u8], k: str, n: Names, s: Shape) -> Found {
+    let x = Block.load(g, b, k, n, s) catch { e => return Found { block: Vec.new(), wrong: e.why } }
+    Found { block: [x], wrong: "" }
+}
+
+/// `k`: what the names of the layers start with. `last`, `pieces` and `out`: the last norm, the pieces, and what
+/// chooses among them, which not every file has.
+pub fn Teller.load(g: ears.gguf.Gguf, b: [u8], k: str, last: str, pieces: str, out: str, n: Names, s: Shape) -> Teller needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    if s.d % 32 != 0 || s.few == 0 || s.heads % s.few != 0 || s.turn.part > s.e || s.turn.part % 2 != 0 || s.turn.part == 0 || n.up.len() == 0 { fail ears.tensors.shape() }
+    let which: Vec<u64> = []
+    for l in 0..s.layers { which.push(l) }
+    let read = std.tasks.par_map_dynamic(which, 1) { l => found(g, b, "$k.$l", n, s) }
+    let blocks: Vec<Block> = []
+    for i in 0..read.len() {
+        if read[i].wrong != "" { fail ears.tensors.Wrong { why: read[i].wrong.clone() } }
+        blocks.append_move(std.mem.take(mut read[i].block))
+    }
+    Teller {
+        blocks,
+        last: Level.load(g, b, last, s.d, s.least, s.even)?,
+        pieces: g.bytes(b, pieces, s.words, s.d)?,
+        out: if g.has("$out.weight") { [g.linear(b, out, s.words, s.d)?] } else { [] },
+        d: s.d,
+        heads: s.heads,
+        few: s.few,
+        e: s.e,
+        turn: s.turn,
+        grow: 1.0,
+        adds: 1.0,
+        sharp: 0.0,
+        both: false,
+        view: 0,
+    }
+}
+
+/// The pieces that make up `text`, the longest first each time, written as GPT-2 writes them.
+pub fn pieces_of(names: [str], text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let known = Map.new<str, u64>()
+    for i in 0..names.len() { known.insert(names[i].clone(), i) }
+    let all: Vec<str> = []
+    for v in std.bytes.of_str(text) {
+        // a byte that is no letter by itself has one after U+0100
+        let c = v.to_u32()
+        all.push(std.text.from_scalar(if c < 33 { c + 256 } else if c >= 127 && c < 161 { c - 127 + 33 + 256 } else if c == 173 { 256 + 67 } else { c }))
+    }
+    let i: u64 = 0
+    while i < all.len() {
+        let to = std.num.min(all.len(), i + 24)
+        while to > i {
+            let s = std.text.join(all[i..to].to_vec(), "")
+            let id = known.get(s) catch { _ => { to -= 1; continue } }
+            out.push(id)
+            break
+        }
+        i = std.num.max(to, i + 1)
+    }
+    out
+}
+
+/// The words of pieces that write a space "▁" and a byte "<0x0A>".
+pub fn words_of(names: [str], said: [u64]) -> str {
+    let out: Vec<u8> = []
+    for id in said {
+        let p = names[id]
+        if p.len() == 6 && p.starts_with("<0x") {
+            let v: u32 = 0
+            for c in ears.text.scalars(p[3..5]) { v = v * 16 + if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 } }
+            out.push((v & 255).to_u8())
+        } else if !(p.starts_with("<") && p.ends_with(">") && p.len() > 2) { out.append_move(std.bytes.of_str(p.replace("▁", " "))) }
+    }
+    std.text.show(std.text.from_utf8_lossy(out).trim())
+}

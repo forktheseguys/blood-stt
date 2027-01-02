@@ -1,0 +1,301 @@
+//! SenseVoice and Fun-ASR (Alibaba), written from their published architecture: an encoder whose layers look at the
+//! whole sound and remember what is near, then a choice of a piece for each row, or a language model that writes.
+namespace ears.sanm
+
+/// Frames of 25 ms every 10 ms.
+const LEN: u64 = 400
+const HOP: u64 = 160
+/// A row is made of so many frames, and the next one starts so many later.
+const MANY: u64 = 7
+const NEXT: u64 = 6
+/// The most pieces Fun-ASR writes for one hearing.
+const MOST: u64 = 448
+
+struct Ear {
+    waves: ears.linear.Packed,
+    bands: ears.linear.Packed,
+    shift: Vec<f32>,
+    size: Vec<f32>,
+    first: Layer,
+    layers: Vec<Layer>,
+    middle: ears.fast.Norm,
+    more: Vec<Layer>,
+    last: ears.fast.Norm,
+    d: u64,
+    heads: u64,
+}
+
+struct Layer { norm: ears.fast.Norm, qkv: ears.linear.Linear, near: Vec<f32>, out: ears.linear.Linear, after: ears.fast.Norm, up: ears.linear.Linear, down: ears.linear.Linear }
+
+struct Found { layer: Vec<Layer>, wrong: str }
+
+/// SenseVoice: Chinese, Cantonese, English, Japanese and Korean.
+pub struct Sense { ear: Ear, tell: Vec<f32>, ctc: ears.linear.Linear, blank: u64, names: Vec<str>, tongues: Vec<(str, u64)>, kept: Vec<u64> }
+
+/// Fun-ASR: what the language model reads is made of the encoder's rows by a few layers more.
+pub struct Fun {
+    ear: Ear,
+    first: ears.linear.Linear,
+    second: ears.linear.Linear,
+    layers: Vec<ears.writer.Block>,
+    heads: u64,
+    short: bool,
+    teller: ears.teller.Teller,
+    names: Vec<str>,
+    before: Vec<u64>,
+    after: Vec<u64>,
+    ends: Vec<u64>,
+}
+
+/// What Fun-ASR calls the languages.
+const TONGUES: [(str, str); 30] = [
+    ("zh", "中文"), ("en", "英文"), ("yue", "粤语"), ("ja", "日文"), ("ko", "韩文"), ("vi", "越南语"), ("id", "印尼语"), ("th", "泰语"),
+    ("ms", "马来语"), ("fil", "菲律宾语"), ("ar", "阿拉伯语"), ("hi", "印地语"), ("bg", "保加利亚语"), ("hr", "克罗地亚语"), ("cs", "捷克语"),
+    ("da", "丹麦语"), ("nl", "荷兰语"), ("et", "爱沙尼亚语"), ("fi", "芬兰语"), ("el", "希腊语"), ("hu", "匈牙利语"), ("ga", "爱尔兰语"),
+    ("lv", "拉脱维亚语"), ("lt", "立陶宛语"), ("mt", "马耳他语"), ("pl", "波兰语"), ("pt", "葡萄牙语"), ("ro", "罗马尼亚语"), ("sk", "斯洛伐克语"), ("sv", "瑞典语"),
+]
+
+fn scale(f: f64) -> f64 { 1127.0 * (1.0 + f / 700.0).ln() }
+fn hz(m: f64) -> f64 { 700.0 * ((m / 1127.0).exp() - 1.0) }
+
+/// `x` past a step of the layer that `first` starts from nothing.
+fn Layer.run(s: Layer, x: [f32], t: u64, d: u64, h: u64, first: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let all = s.qkv.apply(y, t)
+    let v = ears.parts.cut(all, 3 * d, 2 * d, 3 * d)
+    let near = ears.parts.along(v, t, d, s.near, [], (s.near.len() / d - 1) / 2)
+    ears.num.add(mut near, v)
+    let seen = ears.parts.look(ears.parts.cut(all, 3 * d, 0, d), ears.parts.cut(all, 3 * d, d, 2 * d), v, t, t, h, [])
+    let z = s.out.apply(seen, t)
+    ears.num.add(mut z, near)
+    if !first { ears.num.add(mut z, x) }
+    let b = ears.par.block(t, 2 * t * d * s.up.n())
+    std.tasks.par_for_chunks_mut(mut z, b * d, { _: u64, mut o: [f32] => {
+        let r = o.len() / d
+        let y = o.to_vec()
+        s.after.run(mut y)
+        let w = s.up.here(y, r)
+        ears.fast.relu(mut w)
+        ears.num.add(mut o, s.down.here(w, r))
+    } })
+    z
+}
+
+/// Rows of the sound, one every 60 ms, and how many.
+fn Ear.listen(m: Ear, x: [f32]) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let n = (x.len() - LEN) / HOP + 1
+    let bins = m.bands.n
+    let half = m.bands.k
+    let bands = Vec.filled<f32>(n * bins, 0.0)
+    let b = ears.par.block(n, n * LEN * 2 * half)
+    std.tasks.par_for_chunks_mut(mut bands, b * bins, { c: u64, mut o: [f32] => {
+        let r = o.len() / bins
+        let see = Vec.with_capacity<f32>(r * LEN)
+        for i in c * b..c * b + r {
+            let w = x[i * HOP..i * HOP + LEN].to_vec()
+            ears.num.scale(mut w, 32768.0)
+            let mean = ears.num.total(w) / LEN.to_f32()
+            let was = (w[0] - mean)
+            for j in 0..LEN {
+                let v = w[j] - mean
+                w[j] = v - 0.97 * was
+                was = v
+            }
+            see.append_move(w)
+        }
+        let z = m.waves.times(see, r, [])
+        let p = Vec.with_capacity<f32>(r * half)
+        for i in 0..r { for k in 0..half {
+            let (re, im) = (z[i * 2 * half + k], z[(i * 2 + 1) * half + k])
+            p.push(re * re + im * im)
+        } }
+        m.bands.run(p, r, [], mut o)
+        for i in 0..o.len() { o[i] = ears.num.log(o[i].max(0.00000011920929)) }
+    } })
+    let t = (n + NEXT - 1) / NEXT
+    let out = Vec.with_capacity<f32>(t * MANY * bins)
+    for i in 0..t { for k in 0..MANY {
+        let at = i * NEXT + k
+        let from = std.num.min(if at < MANY / 2 { 0 } else { at - MANY / 2 }, n - 1)
+        ears.num.append(mut out, bands[from * bins..(from + 1) * bins])
+    } }
+    let w = MANY * bins
+    if m.shift.len() > 0 { for i in 0..t {
+        ears.num.add(mut out[i * w..(i + 1) * w], m.shift)
+        ears.num.times(mut out[i * w..(i + 1) * w], m.size)
+    } }
+    (out, t)
+}
+
+/// The encoder over `t` rows.
+fn Ear.hear(m: Ear, rows: [f32], t: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let w = rows.len() / t
+    let x = rows.to_vec()
+    ears.num.scale(mut x, m.d.to_f32().sqrt())
+    // places count from one
+    ears.num.add(mut x, ears.qwen.places(t + 1, w)[w..])
+    let y = m.first.run(x, t, m.d, m.heads, true)
+    for l in m.layers { y = l.run(y, t, m.d, m.heads, false) }
+    m.middle.run(mut y)
+    for l in m.more { y = l.run(y, t, m.d, m.heads, false) }
+    m.last.run(mut y)
+    y
+}
+
+/// What is said in `x` (16 kHz, 30 s at most). `language`: a code ("zh"), or "" for it to tell.
+pub fn Sense.hear(m: Sense, x: [f32], language: str) -> ears.whisper.Said needs { std.tasks.Tasks } {
+    if x.len() < LEN { return ears.whisper.Said { text: "", language: "" } }
+    let (sound, t) = m.ear.listen(x)
+    let w = sound.len() / t
+    let rows = Vec.new<f32>()
+    let first: u64 = 0
+    for k in m.tongues { if k.0 == language { first = k.1 } }
+    for i in [first, m.kept[0], m.kept[1], m.kept[2]] { ears.num.append(mut rows, m.tell[i * w..(i + 1) * w]) }
+    rows.append_move(sound)
+    let t = t + 4
+    let y = m.ctc.apply(m.ear.hear(rows, t), t)
+    let said: Vec<u64> = []
+    let of = language.clone()
+    for k in ears.fast.ctc_greedy_of(y, t, m.ctc.n(), m.blank) {
+        let id = k.id.to_u64()
+        if said.len() == 0 && of == "" { for l in m.tongues { if m.names[id] == "<|${l.0}|>" { of = l.0.clone() } } }
+        said.push(id)
+    }
+    ears.whisper.Said { text: ears.teller.words_of(m.names, said), language: of }
+}
+
+pub fn Fun.hear(m: Fun, x: [f32], language: str) -> ears.whisper.Said needs { std.tasks.Tasks } {
+    if x.len() < LEN { return ears.whisper.Said { text: "", language: "" } }
+    let (sound, t) = m.ear.listen(x)
+    let y = m.first.apply(m.ear.hear(sound, t), t)
+    ears.fast.relu(mut y)
+    let z = m.second.apply(y, t)
+    for l in m.layers { l.hear(mut z, t, m.teller.d, m.heads) }
+    // the first rows hold it all
+    let keep = if m.short { ((t + 1) / 2 + 1) / 2 } else { t }
+    if m.short { keep = (keep - 1) / 2 + 1 }
+    let of = ""
+    for k in TONGUES { if k.0 == language { of = "成${k.1}" } }
+    let before = m.before.clone()
+    before.append_move(ears.teller.pieces_of(m.names, "语音转写$of："))
+    let rows = Vec.new<f32>()
+    for id in before { rows.append_move(m.teller.row(id)) }
+    ears.num.append(mut rows, z[..keep * m.teller.d])
+    for id in m.after { rows.append_move(m.teller.row(id)) }
+    let desk = m.teller.sit([], 0)
+    let y = m.teller.feed(mut desk, rows, before.len() + keep + m.after.len())
+    ears.whisper.Said { text: ears.whisper.spelled(m.names, m.teller.write(mut desk, y, m.ends, MOST)), language: language.clone() }
+}
+
+fn Layer.load(g: ears.gguf.Gguf, b: [u8], k: str, from: u64, d: u64, wide: u64, sees: u64) -> Layer fails { ears.tensors.Wrong } {
+    Layer {
+        norm: ears.fast.Norm.load(g, b, "$k.norm_attn", from)?,
+        qkv: g.linear(b, "$k.attn.qkv", 3 * d, from)?,
+        near: ears.num.transpose(g.vec(b, "$k.attn.fsmn.weight", d * sees)?, d, sees),
+        out: g.linear(b, "$k.attn.out", d, d)?,
+        after: ears.fast.Norm.load(g, b, "$k.norm_ffn", d)?,
+        up: g.linear(b, "$k.ffn.fc1", wide, d)?,
+        down: g.linear(b, "$k.ffn.fc2", d, wide)?,
+    }
+}
+
+fn found(g: ears.gguf.Gguf, b: [u8], k: str, d: u64, wide: u64, sees: u64) -> Found {
+    let x = Layer.load(g, b, k, d, d, wide, sees) catch { e => return Found { layer: Vec.new(), wrong: e.why } }
+    Found { layer: [x], wrong: "" }
+}
+
+fn layers(g: ears.gguf.Gguf, b: [u8], k: str, n: u64, d: u64, wide: u64, sees: u64) -> Vec<Layer> needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let which: Vec<u64> = []
+    for l in 0..n { which.push(l) }
+    let read = std.tasks.par_map_dynamic(which, 1) { l => found(g, b, "$k.$l", d, wide, sees) }
+    let out: Vec<Layer> = []
+    for i in 0..read.len() {
+        if read[i].wrong != "" { fail ears.tensors.Wrong { why: read[i].wrong.clone() } }
+        out.append_move(std.mem.take(mut read[i].layer))
+    }
+    out
+}
+
+/// `s`: where the settings of the encoder start.
+fn Ear.load(g: ears.gguf.Gguf, b: [u8], s: str) -> Ear needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let bins = g.setting("stt.frontend.num_mels", 8, 512)?
+    let d = g.setting("$s.d_model", 32, 4096)?
+    let w = g.setting("$s.d_input", 8, 8192)?
+    let wide = g.setting("$s.d_ff", 32, 16384)?
+    let sees = g.setting("$s.kernel_size", 1, 63)?
+    let heads = g.setting("$s.n_heads", 1, 64)?
+    if d % 32 != 0 || d % heads != 0 || w != MANY * bins || w % 8 != 0 || g.setting("stt.frontend.lfr_m", MANY, MANY)? != MANY || g.setting("stt.frontend.lfr_n", NEXT, NEXT)? != NEXT { fail ears.tensors.shape() }
+    // the window, and the bands from 20 Hz up
+    let window = Vec.with_capacity<f32>(LEN)
+    for i in 0..LEN { window.push((0.54 - 0.46 * (2.0 * std.f64.PI * i.to_f64() / (LEN - 1).to_f64()).cos()).to_f32()) }
+    let half: u64 = 257
+    let bands = Vec.filled<f32>(bins * half, 0.0)
+    let (low, high) = (scale(20.0), scale(8000.0))
+    let step = (high - low) / (bins + 1).to_f64()
+    for i in 0..bins {
+        let (from, mid, to) = (hz(low + i.to_f64() * step), hz(low + (i + 1).to_f64() * step), hz(low + (i + 2).to_f64() * step))
+        for k in 0..half {
+            let f = k.to_f64() * 31.25
+            if f > from && f < to { bands[i * half + k] = (if f <= mid { (f - from) / (mid - from) } else { (to - f) / (to - mid) }).to_f32() }
+        }
+    }
+    let sized = g.has("frontend.cmvn.shift")
+    Ear {
+        waves: ears.parts.waves(window, 512),
+        bands: ears.linear.Packed.from_rows(bands, bins, half),
+        shift: if sized { g.vec(b, "frontend.cmvn.shift", w)? } else { [] },
+        size: if sized { g.vec(b, "frontend.cmvn.scale", w)? } else { [] },
+        first: Layer.load(g, b, "enc.encoders0.0", w, d, wide, sees)?,
+        layers: layers(g, b, "enc.encoders", g.setting("$s.n_blocks", 2, 256)? - 1, d, wide, sees)?,
+        middle: ears.fast.Norm.load(g, b, "enc.after_norm", d)?,
+        more: layers(g, b, "enc.tp_encoders", g.setting("$s.tp_blocks", 0, 256)?, d, wide, sees)?,
+        last: ears.fast.Norm.load(g, b, "enc.tp_norm", d)?,
+        d,
+        heads,
+    }
+}
+
+pub fn Sense.load(g: ears.gguf.Gguf, b: [u8]) -> Sense needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let ear = Ear.load(g, b, "stt.sensevoice.encoder")?
+    let w = ear.first.qkv.k()
+    let n = g.size("enc.embed.weight") / w
+    let s = "stt.sensevoice.special"
+    let tongues: Vec<(str, u64)> = []
+    for k in ["zh", "en", "yue", "ja", "ko"] { tongues.push((k.clone(), g.setting("$s.lang_$k", 0, n - 1)?)) }
+    let all = g.pieces.len()
+    let head = if g.has("ctc.head.weight") { "ctc.head" } else { "head.ctc" }
+    Sense {
+        tell: g.vec(b, "enc.embed.weight", n * w)?,
+        ctc: g.linear(b, head, all, ear.d)?,
+        blank: g.setting("tokenizer.ggml.blank_token_id", 0, all - 1)?,
+        names: g.pieces.clone(),
+        tongues,
+        kept: [g.setting("$s.event_speech", 0, n - 1)?, g.setting("$s.emotion_neutral", 0, n - 1)?, g.setting("$s.withitn", 0, n - 1)?],
+        ear,
+    }
+}
+
+pub fn Fun.load(g: ears.gguf.Gguf, b: [u8]) -> Fun needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let ear = Ear.load(g, b, "stt.funasr_nano.encoder")?
+    let s = "stt.funasr_nano.adaptor"
+    let wide = g.setting("$s.pre_ffn_dim", 32, 16384)?
+    let teller = ears.qwen.teller(g, b, "stt.funasr_nano.decoder", "dec.layers")?
+    let names = ears.writer.Names { own_norm: "norm_attn", own: "attn", cross_norm: "", cross: "", out: "out", norm: "norm_ffn", up: "ffn.fc1", down: "ffn.fc2" }
+    let before = ears.qwen.named(g, ["<|im_start|>"])?
+    before.append_move(ears.teller.pieces_of(g.pieces, "system\nYou are a helpful assistant."))
+    before.append_move(ears.qwen.named(g, ["<|im_end|>", "Ċ", "<|im_start|>", "user", "Ċ"])?)
+    Fun {
+        first: g.linear(b, "adaptor.linear1", wide, ear.d)?,
+        second: g.linear(b, "adaptor.linear2", teller.d, wide)?,
+        layers: ears.writer.blocks(g, b, "adaptor.blocks", s, names, teller.d, g.setting("$s.block_ffn_dim", 32, 16384)?, true)?,
+        heads: g.setting("$s.n_heads", 1, 64)?,
+        short: g.number("$s.use_low_frame_rate", 0.0) != 0.0,
+        teller,
+        names: g.pieces.clone(),
+        before,
+        after: ears.qwen.named(g, ["<|im_end|>", "Ċ", "<|im_start|>", "assistant", "Ċ"])?,
+        ends: ears.qwen.named(g, ["<|im_end|>", "<|endoftext|>"])?,
+        ear,
+    }
+}

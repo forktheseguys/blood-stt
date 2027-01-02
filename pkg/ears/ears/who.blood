@@ -339,6 +339,7 @@ fn found(g: ears.gguf.Gguf, b: [u8], l: u64, d: u64, wide: u64, heads: u64) -> F
 fn Layer.load(g: ears.gguf.Gguf, b: [u8], k: str, d: u64, wide: u64, heads: u64) -> Layer fails { ears.tensors.Wrong } {
     Layer {
         look: ears.fast.Turned {
+            plain: [],
             norm: ears.fast.Norm.load(g, b, "$k.norm1", d)?,
             qkv: g.linear(b, "$k.attn.w_qkv", 3 * d, d)?,
             sized: Vec.new(),

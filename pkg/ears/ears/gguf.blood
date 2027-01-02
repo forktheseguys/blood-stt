@@ -8,6 +8,8 @@ pub struct Gguf {
     num: Map<str, f64>,
     text: Map<str, str>,
     pub lists: Map<str, Vec<u64>>,
+    /// The short lists of texts: not the pieces, nor how they are put together.
+    words: Map<str, Vec<str>>,
     pub pieces: Vec<str>,
     /// Where the weights start in the file.
     data: u64,
@@ -64,6 +66,21 @@ const NAMES: [(str, str); 21] = [
     ("encoder.blk.", "enc.blocks."),
     ("preproc.", "frontend."),
 ]
+/// The same for those of CrispASR. Other models have parts of these names too: only for Parakeet.
+const CRISP: [(str, str); 12] = [
+    ("parakeet.ff_dim", "stt.parakeet.encoder.d_ff"),
+    ("parakeet.n_mels", "stt.frontend.num_mels"),
+    ("parakeet.pred_hidden", "stt.parakeet.predictor.hidden"),
+    ("parakeet.pred_layers", "stt.parakeet.predictor.n_layers"),
+    ("parakeet.joint_hidden", "stt.parakeet.joint.hidden"),
+    ("parakeet.n_tdt_durations", "stt.parakeet.joint.num_extra_outputs"),
+    ("parakeet.blank_id", "tokenizer.ggml.blank_token_id"),
+    ("parakeet.", "stt.parakeet.encoder."),
+    ("encoder.pre.", "enc.pre_encode."),
+    ("encoder.layers.", "enc.blocks."),
+    ("decoder.embed.", "pred.embed."),
+    ("decoder.lstm.", "pred.lstm."),
+]
 /// The same, further inside a layer's names.
 const INSIDE: [(str, str); 10] = [
     (".attn.q.", ".attn.linear_q."),
@@ -78,13 +95,24 @@ const INSIDE: [(str, str); 10] = [
     (".w_hh", ".Wh.weight"),
 ]
 
-fn usual(k: str) -> str {
+/// `crisp`: is it a Parakeet, whose file may be CrispASR's?
+pub fn usual(k: str, crisp: bool) -> str {
+    if crisp {
+        if k.starts_with("canary_ctc.") { return usual("parakeet.${k[11..]}", true) }
+        if k == "ctc.weight" || k == "ctc.bias" { return "ctc.out${k[3..]}" }
+    }
     for n in NAMES {
         if !k.starts_with(n.0) { continue }
         let out = "${n.1}${k[n.0.len()..]}"
         for i in INSIDE { out = out.replace(i.0, i.1) }
         return out
     }
+    if crisp { for n in CRISP {
+        if !k.starts_with(n.0) { continue }
+        let out = "${n.1}${k[n.0.len()..]}"
+        for i in INSIDE { out = out.replace(i.0, i.1) }
+        return out
+    } }
     if k.ends_with(".Wx") || k.ends_with(".Wh") { "$k.weight" } else { k.clone() }
 }
 
@@ -107,13 +135,14 @@ fn size(kind: u64) -> u64 fails { ears.tensors.Wrong } {
     if kind <= 1 || kind == 7 { 1 } else if kind == 2 || kind == 3 { 2 } else if kind <= 6 { 4 } else if kind >= 10 && kind <= 12 { 8 } else { fail bad() }
 }
 
-/// A whole number of 1 or 4 bytes; none for the other kinds.
+/// A number of 1 or 4 bytes; none for the other kinds.
 fn number(b: [u8], at: u64, kind: u64) -> Option<f64> {
     if kind == 4 { return .Some(ears.tensors.u32_at(b, at).to_f64()) }
     if kind == 5 {
         let v = ears.tensors.u32_at(b, at).to_f64()
         return .Some(if v >= 2147483648.0 { v - 4294967296.0 } else { v })
     }
+    if kind == 6 { return .Some(ears.tensors.f32_at(b, at).to_f64()) }
     if kind == 7 { return .Some(b[at].to_f64()) }
     .None
 }
@@ -129,23 +158,29 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
     let num = Map.new<str, f64>()
     let texts = Map.new<str, str>()
     let lists = Map.new<str, Vec<u64>>()
+    let words = Map.new<str, Vec<str>>()
     let pieces = Vec.new<str>()
+    let crisp = false
     for _ in 0..settings {
-        let k = usual(text(b, mut r)?)
+        let k = usual(text(b, mut r)?, crisp)
         let kind = r.word(b)?
         if kind == TEXT {
-            texts.insert(k, text(b, mut r)?)
+            let v = text(b, mut r)?
+            if k == "general.architecture" { crisp = v == "parakeet" || v == "canary-ctc" }
+            texts.insert(k, v)
         } else if kind == LIST {
             let of = r.word(b)?
             let n = long(b, mut r)?
             if of == TEXT {
+                let few: Vec<str> = []
                 for _ in 0..n {
                     let s = text(b, mut r)?
-                    if k == "tokenizer.ggml.tokens" { pieces.push(s) }
+                    if k == "tokenizer.ggml.tokens" { pieces.push(s) } else if n <= 1024 { few.push(s) }
                 }
+                if few.len() > 0 { words.insert(k, few) }
             } else {
                 let at = r.take(b, n * size(of)?)?
-                if of == 4 || of == 5 {
+                if of >= 4 && of <= 6 {
                     let l = Vec.new<u64>()
                     for i in 0..n { l.push(ears.tensors.u32_at(b, at + i * 4).to_u64()) }
                     lists.insert(k, l)
@@ -156,9 +191,14 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
             if number(b, at, kind) is .Some(v) { num.insert(k, v) }
         }
     }
+    // CrispASR's do not say how the words are chosen
+    if num.contains("stt.parakeet.encoder.d_model") && !texts.contains("stt.parakeet.head_kind") {
+        let head = if !num.contains("stt.parakeet.joint.hidden") { "ctc" } else if (num.get("stt.parakeet.joint.num_extra_outputs") ?? 0.0) > 0.0 { "tdt" } else { "rnnt" }
+        texts.insert("stt.parakeet.head_kind", head)
+    }
     let t = Map.new<str, Tensor>()
     for _ in 0..tensors {
-        let k = usual(text(b, mut r)?)
+        let k = usual(text(b, mut r)?, crisp)
         let dims = r.word(b)?
         let n: u64 = 1
         let cols: u64 = 1
@@ -171,7 +211,7 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
         let kind = r.word(b)?
         t.insert(k, Tensor { n, cols, kind, at: long(b, mut r)? })
     }
-    Gguf { t, num, text: texts, lists, pieces, data: (r.at + 31) / 32 * 32, path: "", isa: ears.linear.detect_isa() }
+    Gguf { t, num, text: texts, lists, words, pieces, data: (r.at + 31) / 32 * 32, path: "", isa: ears.linear.detect_isa() }
 }
 
 pub fn Gguf.has(g: Gguf, k: str) -> bool { g.t.contains(k) }
@@ -187,6 +227,23 @@ pub fn Gguf.number(g: Gguf, k: str, other: f64) -> f64 { g.num.get(k) ?? other }
 
 /// A text of the settings, or `other` without it.
 pub fn Gguf.word(g: Gguf, k: str, other: str) -> str { g.text.get(k) ?? other.clone() }
+
+/// A list of texts of the settings, or of whole numbers; empty without it.
+pub fn Gguf.list(g: Gguf, k: str) -> Vec<str> { g.words.get(k) ?? Vec.new() }
+/// Those with a point are kept as they are written.
+pub fn Gguf.reals(g: Gguf, k: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for v in g.lists.get(k) ?? [] { out.push(std.f32.from_bits(v.to_u32())) }
+    out
+}
+
+/// How many weights `k` has, 0 when there is none.
+pub fn Gguf.size(g: Gguf, k: str) -> u64 {
+    let t = g.t.get(k) catch { _ => return 0 }
+    t.n
+}
+
+pub fn Gguf.numbers(g: Gguf, k: str) -> Vec<u64> { g.lists.get(k) ?? Vec.new() }
 
 /// A whole number of the settings, between `lo` and `hi`.
 pub fn Gguf.setting(g: Gguf, k: str, lo: u64, hi: u64) -> u64 fails { ears.tensors.Wrong } {
