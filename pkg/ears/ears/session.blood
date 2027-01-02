@@ -113,6 +113,8 @@ pub struct Session {
     /// How likely it is that the speaker had finished, from the last hearing alone, when it went up to the
     /// last word.
     likely: Option<f32>,
+    /// Phrases to favour in `lang`: one list, or none.
+    pub favour: Vec<ears.favour.Favour>,
 }
 
 /// `langs`: the languages allowed, as places in the model; the first is assumed at the start.
@@ -122,7 +124,7 @@ pub fn Session.new(m: Models, langs: [u64]) -> Session {
         sound: Vec.new(), sound0: 0, speech: Vec.new(), pos: 0, open0: 0, open: Vec.new(), heard: 0, fresh: false, gap: 0.0,
         before: 0, known: 0, long: 0, vad_rest: Vec.new(), vad: ears.vad.State.new(), speaking: false, quiet: 0, spoke: false,
         done: false, unfinished: false, turn0: 0, last_end: 0.0, ended: true, shown: "", over: false, one_pass: false, silent: false,
-        live_secs: 0.0, live_sound: 0, ends: Vec.new(), old_ends: Vec.new(), settled: Vec.new(), events: Vec.new(), likely: .None,
+        live_secs: 0.0, live_sound: 0, ends: Vec.new(), old_ends: Vec.new(), settled: Vec.new(), events: Vec.new(), likely: .None, favour: Vec.new(),
     }
 }
 
@@ -313,7 +315,7 @@ fn Session.hear_again(mut s: Session, m: Models) needs { std.tasks.Tasks, std.sy
     s.long = map.len().to_i64() * FR
     if map.len() == 0 { return }
     let t0 = now()
-    let all = m.asr.full_among(x, s.langs, BEAM)
+    let all = m.asr.full_among(x, s.langs, BEAM, s.favour)
     let heard = all.lang
     s.keep_rows(m, all, map)
     let tokens = all.tokens
