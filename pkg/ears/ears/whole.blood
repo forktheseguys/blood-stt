@@ -193,25 +193,26 @@ pub fn middle(speech: [bool], a: u64, b: u64) -> u64 {
     at
 }
 
-/// What is said in `x` (16 kHz). `beam`: how many readings are kept at a time, 4 in live voices.
-pub fn words(m: ears.session.Models, x: [f32], lang: u64, beam: u64) -> str needs { std.tasks.Tasks } { written(timed(m, x, lang, beam), m.asr.langs[lang]) }
+/// What is said in `x` (16 kHz). `beam`: how many readings are kept at a time, 4 in live voices. `favour`: words to favour, one
+/// list or none; they need more than one reading.
+pub fn words(m: ears.session.Models, x: [f32], lang: u64, beam: u64, favour: [ears.favour.Favour]) -> str needs { std.tasks.Tasks } { written(timed(m, x, lang, beam, favour), m.asr.langs[lang]) }
 
 /// The same words, with when they were said.
-pub fn timed(m: ears.session.Models, x: [f32], lang: u64, beam: u64) -> Vec<ears.text.Word> needs { std.tasks.Tasks } {
+pub fn timed(m: ears.session.Models, x: [f32], lang: u64, beam: u64, favour: [ears.favour.Favour]) -> Vec<ears.text.Word> needs { std.tasks.Tasks } {
     let x = ended(x)
     let f = Found.new(false)
     f.more(m.vad, m.asr.vad_on, m.asr.vad_off, x, x.len() / ears.vad.CHUNK)
     let speech = f.speech
     let cuts = pieces(speech, std.tasks.Tasks.width())
     // One piece uses every processor for itself; many share them.
-    let heard: Vec<Vec<ears.text.Word>> = if cuts.len() < 2 { [piece(m, x, speech, 0, speech.len(), speech.len(), BEFORE, lang, beam)] } else {
-        std.tasks.par_map_dynamic(shared(cuts, speech.len()), 1) { c => piece(m, x, speech, c.0, c.1, c.2, BEFORE, lang, beam) }
+    let heard: Vec<Vec<ears.text.Word>> = if cuts.len() < 2 { [piece(m, x, speech, 0, speech.len(), speech.len(), BEFORE, lang, beam, favour)] } else {
+        std.tasks.par_map_dynamic(shared(cuts, speech.len()), 1) { c => piece(m, x, speech, c.0, c.1, c.2, BEFORE, lang, beam, favour) }
     }
     let first: Vec<ears.text.Word> = []
     for ws in heard { for w in ws { first.push(w.clone()) } }
     let holes: Vec<(u64, u64, u64)> = []
     for h in skipped(first, speech) { if f.somebody(h.1, h.2, h.0 > 0, h.0 < first.len()) { holes.push(h) } }
-    let found = std.tasks.par_map_dynamic(holes, 1) { h => piece(m, x, speech, h.1, h.2, h.2, 0, lang, beam) }
+    let found = std.tasks.par_map_dynamic(holes, 1) { h => piece(m, x, speech, h.1, h.2, h.2, 0, lang, beam, favour) }
     filled(first, holes, found)
 }
 
@@ -283,13 +284,13 @@ fn shared(cuts: [(u64, u64)], all: u64) -> Vec<(u64, u64, u64)> {
 }
 
 /// The words from frame `a` to `until`, heard with `before` frames ahead of them, up to a little after `b`.
-fn piece(m: ears.session.Models, x: [f32], speech: [bool], a: u64, b: u64, until: u64, before: u64, lang: u64, beam: u64) -> Vec<ears.text.Word> needs { std.tasks.Tasks } {
+fn piece(m: ears.session.Models, x: [f32], speech: [bool], a: u64, b: u64, until: u64, before: u64, lang: u64, beam: u64, favour: [ears.favour.Favour]) -> Vec<ears.text.Word> needs { std.tasks.Tasks } {
     let from = if a > before { a - before } else { 0 }
     let (to, tail) = if b + AFTER < speech.len() { (b + AFTER, ears.session.TAIL) } else { last(speech, from) }
     let (sound, map) = ears.session.without_silence(x[from * FRAME..to * FRAME], speech[from..to], from.to_i64(), tail)
     let out: Vec<ears.text.Word> = []
     if map.len() == 0 { return out }
-    let tokens = m.asr.full(sound, lang, beam)
+    let tokens = m.asr.full(sound, lang, beam, favour)
     for i in 0..tokens.len() { tokens[i].frame = map[std.num.min(tokens[i].frame, map.len() - 1)] }
     for w in ears.text.words(m.asr.pieces, tokens, 0.0) {
         let middle = (w.t + w.te) / 2.0 * 25.0

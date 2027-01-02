@@ -344,7 +344,7 @@ out/blood-stt file parakeet-tdt-0.6b-v3-Q4_K_M.gguf silero_vad.onnx.gz voice.wav
 - `beam=8` keeps the eight likeliest texts as it goes, rather than the likeliest piece each time.
 - `lm=miskal-en-lm.tlm lm_spm=spm-en-1024-v1.model` has a small language model choose among them, 2 MB, made of -1, 0 and 1 (`TLM1` and `TLM2` files, such as those of [miskal-en](https://huggingface.co/freyavoice/miskal-en)). `lm_weight=0.25` and `lm_bonus=0.5` set how much it weighs, and how much a word more is worth. With `offsets=`, and any engine, it settles what the hearings do not agree on.
 
-`hotwords=Fauchelevent,Shahrazad` favours names and words you expect, with Parakeet and Cohere Transcribe. It is by [Adon Metcalfe](https://github.com/adonm). Keep to those that may well be said: a long list costs a few words elsewhere.
+`hotwords=Fauchelevent,Shahrazad` favours names and words you expect, with TinyASR, Parakeet and Cohere Transcribe. It is by [Adon Metcalfe](https://github.com/adonm). Keep to those that may well be said: a long list costs a few words elsewhere.
 
 | Engine | Files it reads | Where they are |
 | --- | --- | --- |

@@ -1,0 +1,196 @@
+//! Words to favour while TinyASR weighs several ways to write the same sound: the names and the terms of a trade.
+//!
+//! Each letter of a phrase that a text is writing makes that text a little likelier, for as long as the phrase goes on. A text
+//! that leaves the phrase before its end loses all of it again: only whole phrases count in the end, and a word that merely
+//! begins like one of them is judged by its sound alone. A phrase is followed by its letters, so that it does not matter how the
+//! model cuts it into pieces.
+namespace ears.favour
+
+/// What a letter is worth, in the logarithm of a chance. Measured on the words of radiology in French, seven voices: 45 % of them
+/// written right at 0, 68 % at 0.6, 74 % at 1, 76 % at 1.5, where they begin to come where nobody said them.
+pub const LETTER: f32 = 1.0
+/// Shorter phrases are in too many others.
+const LEAST: u64 = 3
+
+/// An output of the model that may come next in a phrase, and how many bytes of it this writes.
+@derive(Copy)
+struct Next { out: u64, bytes: u64 }
+
+struct Phrase {
+    /// By how many bytes are written already: what may follow, and how many letters that is.
+    next: Vec<Vec<Next>>
+    letters: Vec<u64>
+}
+
+/// A phrase being written: how many bytes of it, and how many of its letters were counted for good, by a shorter phrase in it.
+@derive(Copy, Eq, Show)
+pub struct At { phrase: u64, bytes: u64, paid: u64 }
+
+/// What a text has begun of the phrases, and what it would lose by leaving them.
+pub struct Begun { at: Vec<At> = [], pub owed: f32 = 0.0 }
+
+pub struct Favour {
+    /// The language, by its place in the model.
+    pub lang: u64
+    phrases: Vec<Phrase>
+    /// By output: the phrases that it begins, and what that is worth.
+    starts: Vec<Vec<At>>
+    worth: Vec<f32>
+    letter: f32
+}
+
+/// In small letters, with one kind of apostrophe, and U+2581 (`▁`) before each word, as the models write.
+fn spelled(phrase: str) -> str {
+    let out = ""
+    for w in low(phrase).replace("\t", " ").replace("\n", " ").split(" ") { if w.len() > 0 { out.push("▁$w") } }
+    out
+}
+fn low(s: str) -> str { std.text.lower(s).replace("’", "'") }
+fn letters_in(s: str) -> u64 { let n: u64 = 0; for c: u32 in s.chars() { if c != 0x2581 { n += 1 } }; n }
+
+/// What the word before may be tied to this one with: "l'hépatomégalie".
+fn elided(code: str, word: str) -> Vec<str> {
+    if !code.starts_with("fr") && !code.starts_with("it") { return [] }
+    for v in ["a", "à", "â", "e", "é", "è", "ê", "h", "i", "î", "o", "ô", "œ", "u", "y"] { if word.starts_with(v) { return if code.starts_with("fr") { ["l'", "d'"] } else { ["l'", "un'", "dell'"] } } }
+    []
+}
+
+/// `outs`: what each output of the model writes in this language. `code`: the language, "fr". `letter`: see `LETTER`.
+pub fn Favour.new(outs: [str], phrases: [str], code: str, lang: u64, letter: f32) -> Favour {
+    let f = Favour { lang, phrases: [], starts: Vec.filled(outs.len(), Vec.new<At>()), worth: Vec.filled<f32>(outs.len(), 0.0), letter }
+    // The outputs are looked at once for all the phrases.
+    let by = Map.new<str, Vec<u64>>()
+    let longest: u64 = 0
+    for i in 0..outs.len() {
+        if outs[i].is_empty() || outs[i].starts_with("<") { continue }
+        let p = low(outs[i])
+        longest = std.num.max(longest, p.len())
+        let same = by.get(p) catch { _ => Vec.new<u64>() }
+        same.push(i)
+        by.insert(p, same)
+    }
+    let known = Map.new<str, bool>()
+    for p in phrases {
+        let t = spelled(p)
+        if letters_in(t) < LEAST || known.contains(t) { continue }
+        known.insert(t.clone(), true)
+        // Not every language file has the letters "œ" and "æ".
+        if !f.add(t, 0, by, longest) { t = t.replace("œ", "oe").replace("æ", "ae"); if !f.add(t, 0, by, longest) { continue } }
+        let bare = t["▁".len()..].clone()
+        for e in elided(code, bare) { let _ = f.add("▁$e$bare", letters_in(e), by, longest) }
+    }
+    f
+}
+
+/// `free`: the first letters, that count for nothing. False: the model has no way to write it.
+fn Favour.add(mut f: Favour, t: str, free: u64, by: Map<str, Vec<u64>>, longest: u64) -> bool {
+    let n = t.len()
+    let next = Vec.with_capacity<Vec<Next>>(n)
+    let letters: Vec<u64> = []
+    for a in 0..n + 1 { letters.push(if t.is_char_boundary(a) { letters_in(t[..a]).saturating_sub(free) } else { 0 }) }
+    // Only where a piece can end after others from the start.
+    let reached = Vec.filled<bool>(n + 1, false)
+    reached[0] = true
+    for a in 0..n {
+        let here: Vec<Next> = []
+        if reached[a] {
+            for b in a + 1..std.num.min(n, a + longest) + 1 {
+                if !t.is_char_boundary(b) { continue }
+                let same = by.get(t[a..b]) catch { _ => continue }
+                for out in same { here.push(Next { out, bytes: b - a }) }
+                reached[b] = true
+            }
+        }
+        next.push(here)
+    }
+    // What the pieces cannot write to the end is left out.
+    if !reached[n] { return false }
+    let phrase = f.phrases.len()
+    for x in next[0] {
+        f.starts[x.out].push(At { phrase, bytes: x.bytes, paid: 0 })
+        f.worth[x.out] = f.worth[x.out].max(letters[x.bytes].to_f32() * f.letter)
+    }
+    f.phrases.push(Phrase { next, letters })
+    true
+}
+
+pub fn Favour.is_empty(f: Favour) -> bool { f.phrases.is_empty() }
+
+/// What a text has begun once it writes `out` too, and what it gains for good.
+pub fn Favour.after(f: Favour, b: Begun, out: u64) -> (Begun, f32) {
+    let all: Vec<At> = []
+    for a in b.at { for x in f.phrases[a.phrase].next[a.bytes] { if x.out == out { all.push(At { phrase: a.phrase, bytes: a.bytes + x.bytes, paid: a.paid }) } } }
+    for a in f.starts[out] { all.push(a) }
+    let (won, paid) = (0u64, 0u64)
+    for a in all {
+        let p = f.phrases[a.phrase]
+        if a.bytes == p.next.len() {
+            won = std.num.max(won, p.letters[a.bytes].saturating_sub(a.paid))
+            paid = std.num.max(paid, p.letters[a.bytes])
+        }
+    }
+    let begun = Begun {}
+    let owed: u64 = 0
+    for a in all {
+        let p = f.phrases[a.phrase]
+        if a.bytes == p.next.len() { continue }
+        let x = At { phrase: a.phrase, bytes: a.bytes, paid: std.num.max(a.paid, paid) }
+        owed = std.num.max(owed, p.letters[x.bytes].saturating_sub(x.paid))
+        begun.at.push(x)
+    }
+    begun.owed = owed.to_f32() * f.letter
+    (begun, won.to_f32() * f.letter)
+}
+
+/// `logit`, a value for each output, with what each is worth after `b`, counted from a text that has left its phrases.
+/// `blank` writes nothing: all stays as it is.
+pub fn Favour.weighed(f: Favour, b: Begun, logit: [f32], blank: u64) -> Vec<f32> {
+    let all = logit.to_vec()
+    for k in 0..all.len() { all[k] += f.worth[k] }
+    for a in b.at {
+        for x in f.phrases[a.phrase].next[a.bytes] {
+            let (begun, won) = f.after(b, x.out)
+            all[x.out] = logit[x.out] + begun.owed + won
+        }
+    }
+    all[blank] = logit[blank] + b.owed
+    all
+}
+
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.001 }
+/// What a text is worth after all of `outs`, when it stops there.
+fn gained(f: Favour, outs: [u64]) -> f32 {
+    let b = Begun {}
+    let sum: f32 = 0.0
+    for o in outs { let (next, won) = f.after(b, o); b = next; sum += won }
+    sum
+}
+
+test "a whole phrase counts, however it is cut, and one that is left does not" {
+    let outs = ["<blk>", "▁foi", "e", "▁", "f", "oie", "▁Foie", "▁fois", "x", "▁gras"]
+    let f = Favour.new(outs, ["foie"], "fr", 0, 1.0)
+    assert near(gained(f, [1, 2]), 4.0) && near(gained(f, [3, 4, 5]), 4.0) && near(gained(f, [6]), 4.0)
+    assert near(gained(f, [7]), 0.0) && near(gained(f, [1]), 0.0) && near(gained(f, [1, 8, 2]), 0.0)
+    // A longer phrase adds what it has more, and nothing is counted twice.
+    let g = Favour.new(outs, ["foie", "foie gras"], "fr", 0, 1.0)
+    assert near(gained(g, [6, 9]), 8.0) && near(gained(g, [6, 8]), 4.0)
+}
+test "a word is known behind an apostrophe" {
+    let outs = ["<blk>", "▁l'", "▁d", "’", "épan", "chement", "▁épan", "▁m'"]
+    let f = Favour.new(outs, ["Épanchement"], "fr", 0, 1.0)
+    assert near(gained(f, [1, 4, 5]), 11.0) && near(gained(f, [2, 3, 4, 5]), 11.0) && near(gained(f, [6, 5]), 11.0)
+    assert near(gained(f, [7, 4, 5]), 0.0)
+}
+test "a letter the model does not have is written with two" {
+    let f = Favour.new(["<blk>", "▁coe", "lio", "▁n", "æ", "vus"], ["cœlio", "nævus", "Œdème"], "fr", 0, 1.0)
+    assert near(gained(f, [1, 2]), 6.0) && near(gained(f, [3, 4, 5]), 5.0) && f.phrases.len() == 2
+}
+test "each output weighs what it leads to, and silence changes nothing" {
+    let outs = ["<blk>", "▁foi", "e", "x"]
+    let f = Favour.new(outs, ["foie", "zz", "abc"], "fr", 0, 1.0)
+    let none = Begun {}
+    let flat = [0.0f32, 0.0, 0.0, 0.0]
+    assert f.weighed(none, flat, 0) == [0.0f32, 3.0, 0.0, 0.0]
+    let (b, won) = f.after(none, 1)
+    assert near(won, 0.0) && near(b.owed, 3.0) && f.weighed(b, flat, 0) == [3.0f32, 3.0, 4.0, 0.0]
+}

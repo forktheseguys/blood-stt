@@ -17,7 +17,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
             let x = Vec.new<f32>()
             for i in 22..b.len() / 2 { x.push(ears.voice.sample(b, 2 * i)) }
             let t1 = std.sys.Clock.now()
-            let said = ears.whole.words(m, x, lang, beam)
+            let said = ears.whole.words(m, x, lang, beam, [])
             let parts = Vec.new<str>()
             for p in f.split("/") { parts.push(p.clone()) }
             std.sys.Stdio.eprintln("${parts[parts.len() - 1]} ${ms(x.len() * 62500)} ${ms(std.sys.Clock.now() - t1)}")
