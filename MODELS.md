@@ -1,9 +1,10 @@
 # The models it runs
 
 A model is one file that you choose and download. blood-stt tells by itself what it is. Every model below was run here
-with the file named, on sentences of [FLEURS](https://huggingface.co/datasets/google/fleurs) in one of its languages.
+with a published file, on sentences of [FLEURS](https://huggingface.co/datasets/google/fleurs) in one of its languages.
 For each engine that [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) has too, the words were compared
 with its own on the same file. The families that are not in the [README](README.md) run on the processor only.
+17 of TinyASR's 38 packs were only started, for want of sound in their languages.
 
 Read the licence of a model before you ship it: some do not allow selling.
 
