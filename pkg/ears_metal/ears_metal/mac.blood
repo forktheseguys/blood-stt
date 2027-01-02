@@ -200,7 +200,7 @@ fn half(kernels: bool, g: ears.gguf.Gguf, b: [u8], s: str) -> Half needs { Metal
 
 /// Which of the kernels' steps. The last three are one for each kind of weights, the place of theirs in `KINDS`.
 @derive(Copy)
-enum Step { Floats, Whole, Norm, Apart, Add, Gate, Along, Share, First, Second, Turned, Spread, FlowSlim, Taken, Lay, LookBack, LookSound, Pick, Squeeze, Sized, Swish, Turn, LookBackWide, LookSoundWide, FlowWide, FlowMiddle, Product(u64), Few(u64), Piece(u64) }
+enum Step { Floats, Whole, Norm, Apart, Add, Gate, Along, Share, First, Second, Turned, Spread, Heed, Taken, Lay, LookBack, LookSound, Pick, Squeeze, Sized, Swish, Turn, LookBackWide, LookSoundWide, Product(u64), Few(u64), Piece(u64) }
 
 /// Whose steps: a model asks the card to make ready only its own.
 const PARAKEET: u64 = 1
@@ -210,11 +210,11 @@ const WHISPER: u64 = 4
 const WRITES: u64 = 8
 const WIDE: u64 = 16
 const ALL: u64 = 31
-const STEPS: [(str, u64); 26] = [
+const STEPS: [(str, u64); 24] = [
     ("product_floats", ALL), ("product_whole", ALL), ("norm", PARAKEET | WHISPER), ("apart", PARAKEET), ("add", PARAKEET | COHERE | WHISPER),
     ("gate", PARAKEET | COHERE), ("along", PARAKEET | COHERE), ("share", PARAKEET), ("first", PARAKEET | COHERE), ("second", PARAKEET | COHERE), ("turned", PARAKEET | COHERE),
-    ("spread", WHISPER), ("flow_slim", WHISPER), ("taken", PARAKEET), ("lay", WRITES), ("look_back", WHISPER), ("look_sound", WHISPER), ("pick", WRITES), ("squeeze", WRITES),
-    ("sized", COHERE), ("swish", COHERE), ("turn", COHERE), ("look_back_wide", WIDE), ("look_sound_wide", WIDE), ("flow_wide", COHERE), ("flow_middle", COHERE),
+    ("spread", WHISPER), ("heed", COHERE | WHISPER), ("taken", PARAKEET | COHERE | WHISPER), ("lay", WRITES), ("look_back", WHISPER), ("look_sound", WHISPER), ("pick", WRITES), ("squeeze", WRITES),
+    ("sized", COHERE), ("swish", COHERE), ("turn", COHERE), ("look_back_wide", WIDE), ("look_sound_wide", WIDE),
 ]
 
 /// Whose steps the model of `g` needs, whose encoder has its settings at `s`.
@@ -679,7 +679,7 @@ fn Reading.fast(mut r: Reading, g: ears.gguf.Gguf, b: [u8], s: str, d: u64) -> F
     let many = g.setting("$s.n_layers", 1, 128)?
     if g.word("$s.norm", "") == "rms_norm" {
         let e = d / g.setting("$s.n_heads", 1, 64)?
-        if e != 64 && e != 96 && e != 128 { fail ears.tensors.shape() }
+        if e % 32 != 0 { fail ears.tensors.shape() }
         for l in 0..many { swung.push(r.swung(g, b, s, l, d, e)?) }
         turns = r.keep(ears.fast.turns(0, PLACES, e))
     } else {
@@ -850,8 +850,8 @@ fn Way.go(w: Way, step: Step, j: Job, bufs: [At], groups: Size, threads: u64) ne
 
 fn at_of(s: Step) -> u64 {
     match s {
-        .Floats => 0, .Whole => 1, .Norm => 2, .Apart => 3, .Add => 4, .Gate => 5, .Along => 6, .Share => 7, .First => 8, .Second => 9, .Turned => 10, .Spread => 11, .FlowSlim => 12, .Taken => 13,
-        .Lay => 14, .LookBack => 15, .LookSound => 16, .Pick => 17, .Squeeze => 18, .Sized => 19, .Swish => 20, .Turn => 21, .LookBackWide => 22, .LookSoundWide => 23, .FlowWide => 24, .FlowMiddle => 25,
+        .Floats => 0, .Whole => 1, .Norm => 2, .Apart => 3, .Add => 4, .Gate => 5, .Along => 6, .Share => 7, .First => 8, .Second => 9, .Turned => 10, .Spread => 11, .Heed => 12, .Taken => 13,
+        .Lay => 14, .LookBack => 15, .LookSound => 16, .Pick => 17, .Squeeze => 18, .Sized => 19, .Swish => 20, .Turn => 21, .LookBackWide => 22, .LookSoundWide => 23,
         .Product(k) => STEPS.len() + 3 * k, .Few(k) => STEPS.len() + 3 * k + 1, .Piece(k) => STEPS.len() + 3 * k + 2,
     }
 }
@@ -955,11 +955,23 @@ fn Way.layer(w: Way, l: Layer, o: Desk, far: At, t: u64, d: u64, h: u64, sees: u
 /// What the layer `l` makes of the waves for `n` distances, kept as half floats: the card has room for more of them.
 fn Way.distances(w: Way, l: Layer, waves: At, c: At, n: u64, beside: u32) needs { Metal } { w.linear(l.pos, waves, c, n, HALF, beside) }
 
-/// What every row (q) takes of every other (k, v), left in z. Heads have 64 values, 96 or 128.
+/// How many rows look at the others at a time: all at once would take a lot of room for a long sound.
+const ROWS: u64 = 512
+
+/// What every row (q) takes of every other (k, v), left in z.
 fn Way.heeds(w: Way, o: Desk, t: u64, d: u64, h: u64) needs { Metal } {
     let e = d / h
-    let (step, rows): (Step, u64) = if e == 64 { (.FlowSlim, 16) } else if e == 96 { (.FlowMiddle, 8) } else { (.FlowWide, 8) }
-    w.go(step, Job { t: u(t), k: u(e), b_row: u(d), by: 1.0 / e.to_f32().sqrt() }, [o.q, o.k, o.z, o.v], Size { x: (t + rows - 1) / rows, y: h, z: 1 }, 32)
+    let from: u64 = 0
+    while from < t {
+        let r = std.num.min(t - from, ROWS)
+        let skip = from * d * 4
+        // half floats, each head from a whole float on
+        let head = (r * t + 1) / 2
+        w.product(if e % 32 == 0 { Step.Whole } else { Step.Floats }, Job { n: u(t), t: u(r), k: u(e), a_row: u(d), b_row: u(d), c_row: u(t), a_head: u(e), b_head: u(e), c_head: u(head), more: HALF, by: 1.0 / e.to_f32().sqrt() }, h, o.k, At { b: o.q.b, at: o.q.at + skip }, o.near)
+        w.go(.Heed, Job { t: u(t), c_head: u(2 * head) }, [o.near, o.near, o.near, o.near], Size { x: r, y: h, z: 1 }, 32)
+        w.product(.Taken, Job { n: u(e), t: u(r), k: u(t), a_row: u(t), b_row: u(d), c_row: u(d), a_head: u(2 * head), b_head: u(e), c_head: u(e) }, h, o.near, o.v, At { b: o.z.b, at: o.z.at + skip })
+        from += r
+    }
 }
 
 fn Way.gated(w: Way, s: Gated, o: Desk, t: u64, d: u64) needs { Metal } {
@@ -1088,10 +1100,11 @@ fn MetalCard.table(m: MetalCard, t: u64) -> Option<(Vec<u64>, Desk)> needs { Met
     // what is brought to the size of what writes is left in q, k and v
     let more = if m.pen.len() > 0 { std.num.max(d, m.pen[0].d) } else { d }
     let n = 2 * t - 1
+    let some = h * (std.num.min(t, ROWS) * t + 1) / 2
     // x, y, z, q, k, v, near, then p, apart
     let sizes = match m.part {
-        .Whisper(f) => [t * d, t * d, std.num.max(2 * t * 3 * f.bins, t * std.num.max(m.wide, 3 * d)), t * d, t * d, t * d, 1, 1, 1]
-        .Fast(f) => if f.swung.len() > 0 { [t * d, t * more, t * std.num.max(std.num.max(m.wide, 2 * d), more), t * more, t * d, t * d, 1, t * m.wide, 1] } else { [t * d, t * d, t * std.num.max(m.wide, 2 * d), t * d, t * d, t * d, h * (t * t + 1) / 2 + h, if t > HELD || m.far == 0 { (n * d + 1) / 2 } else { 1 }, h * (t * std.num.min(n, t + 31) + 1) / 2 + h] }
+        .Whisper(f) => [t * d, t * d, std.num.max(2 * t * 3 * f.bins, t * std.num.max(m.wide, 3 * d)), t * d, t * d, t * d, some, 1, 1]
+        .Fast(f) => if f.swung.len() > 0 { [t * d, t * more, t * std.num.max(std.num.max(m.wide, 2 * d), more), t * more, t * d, t * d, some, t * m.wide, 1] } else { [t * d, t * d, t * std.num.max(m.wide, 2 * d), t * d, t * d, t * d, h * (t * t + 1) / 2 + h, if t > HELD || m.far == 0 { (n * d + 1) / 2 } else { 1 }, h * (t * std.num.min(n, t + 31) + 1) / 2 + h] }
     }
     let (starts, all) = laid(sizes)
     // what the first steps of the fast ones need is free again for their layers

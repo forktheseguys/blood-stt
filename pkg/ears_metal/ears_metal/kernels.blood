@@ -404,81 +404,17 @@ kernel void spread(ARGS) {
     c[j] = at >= 1 && at <= p.t ? b[(at - 1) * p.k + j % (3 * p.k) / 3] : 0.0f;
 }
 
-// What `8 R` rows (a) of one head take of t others (b: what is looked at, s: what is given), `E` times 8 values each:
-// all of it in registers, 16 of the others at a time. How much a row takes of each is known but for a factor until the
-// last of them: `top` is the likest one so far, and what was taken before a liker one fades. A group of 32, which hold
-// two values side by side of every block; those of a row are 1 and 8 apart. The idea is in transcribe.blood (chocochu,
-// MIT: see THIRD-PARTY.md).
-template <uint R, uint E>
-void flow(constant Job& p, device const float* a, device const float* b, device float* c, device const float* s, uint3 g, uint i) {
-    const uint r = ((i >> 1) & 3) | ((i >> 2) & 4), e = ((i & 1) | ((i >> 2) & 2)) * 2;
-    const uint t0 = g.x * 8 * R + r, head = g.y * p.k;
-    a += head + e;
-    b += head + r;
-    s += head + e;
-    simdgroup_matrix<float, 8, 8> looks[R * E];
-    simdgroup_matrix<float, 8, 8> takes[R * E];
-    float top[R], sum[R];
-    for (uint x = 0; x < R; x++) {
-        device const float* row = a + min(t0 + 8 * x, p.t - 1) * p.b_row;
-        for (uint z = 0; z < E; z++) {
-            pair(looks[x * E + z], vec<float, 2>(row[8 * z] * p.by, row[8 * z + 1] * p.by));
-            takes[x * E + z] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        }
-        top[x] = -1e30f;
-        sum[x] = 0;
-    }
-    for (uint k = 0; k < p.t; k += 16) {
-        simdgroup_matrix<float, 8, 8> like[R * 2];
-        for (uint x = 0; x < R * 2; x++) like[x] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        for (uint y = 0; y < 2; y++) {
-            const uint o = k + 8 * y + e;
-            device const float* one = b + min(o, p.t - 1) * p.b_row;
-            device const float* two = b + min(o + 1, p.t - 1) * p.b_row;
-            for (uint z = 0; z < E; z++) {
-                simdgroup_matrix<half, 8, 8> keys;
-                pair(keys, half2(half(one[8 * z]), half(two[8 * z])));
-                for (uint x = 0; x < R; x++) simdgroup_multiply_accumulate(like[x * 2 + y], looks[x * E + z], keys, like[x * 2 + y]);
-            }
-        }
-        simdgroup_matrix<half, 8, 8> share[R * 2];
-        for (uint x = 0; x < R; x++) {
-            float high = top[x];
-            for (uint y = 0; y < 2; y++) for (uint q = 0; q < 2; q++) if (k + 8 * y + e + q < p.t) high = max(high, like[x * 2 + y].thread_elements()[q]);
-            high = max(high, simd_shuffle_xor(high, 1));
-            high = max(high, simd_shuffle_xor(high, 8));
-            const float fade = exp(top[x] - high);
-            top[x] = high;
-            sum[x] *= fade;
-            for (uint z = 0; z < E; z++) { takes[x * E + z].thread_elements()[0] *= fade; takes[x * E + z].thread_elements()[1] *= fade; }
-            for (uint y = 0; y < 2; y++) {
-                float w[2];
-                for (uint q = 0; q < 2; q++) { w[q] = k + 8 * y + e + q < p.t ? exp(like[x * 2 + y].thread_elements()[q] - high) : 0.0f; sum[x] += w[q]; }
-                pair(share[x * 2 + y], half2(half(w[0]), half(w[1])));
-            }
-        }
-        for (uint y = 0; y < 2; y++) {
-            const uint o = k + 8 * y + r;
-            const bool in = o < p.t;
-            device const float* row = s + min(o, p.t - 1) * p.b_row;
-            for (uint z = 0; z < E; z++) {
-                simdgroup_matrix<half, 8, 8> gives;
-                pair(gives, in ? half2(half(row[8 * z]), half(row[8 * z + 1])) : half2(0, 0));
-                for (uint x = 0; x < R; x++) simdgroup_multiply_accumulate(takes[x * E + z], share[x * 2 + y], gives, takes[x * E + z]);
-            }
-        }
-    }
-    for (uint x = 0; x < R; x++) {
-        float all = sum[x] + simd_shuffle_xor(sum[x], 1);
-        all += simd_shuffle_xor(all, 8);
-        if (t0 + 8 * x >= p.t) continue;
-        device float* row = c + (t0 + 8 * x) * p.b_row + head + e;
-        for (uint z = 0; z < E; z++) { row[8 * z] = takes[x * E + z].thread_elements()[0] / all; row[8 * z + 1] = takes[x * E + z].thread_elements()[1] / all; }
-    }
+// What each row takes of t others, in place, in half floats. A group of 32 a row.
+kernel void heed(ARGS) {
+    device half* y = (device half*)c + g.y * p.c_head + g.x * p.t;
+    float top = -1e30f;
+    for (uint j = i; j < p.t; j += 32) top = max(top, float(y[j]));
+    top = simd_max(top);
+    float sum = 0;
+    for (uint j = i; j < p.t; j += 32) sum += exp(float(y[j]) - top);
+    const float by = 1.0f / simd_sum(sum);
+    for (uint j = i; j < p.t; j += 32) y[j] = half(exp(float(y[j]) - top) * by);
 }
-kernel void flow_slim(ARGS) { flow<2, 8>(p, (device const float*)a, b, c, s, g, i); }
-kernel void flow_middle(ARGS) { flow<1, 12>(p, (device const float*)a, b, c, s, g, i); }
-kernel void flow_wide(ARGS) { flow<1, 16>(p, (device const float*)a, b, c, s, g, i); }
 
 // What writes: 16 numbers a row (`Row` in ears/card.blood), then the pieces it chose, 8 rows a step.
 struct Row { uint voice, at, heard, piece, next[12]; };

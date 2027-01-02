@@ -41,10 +41,8 @@ made public:
   from the kernels of [Vein](https://github.com/aidengeungeun/vein), by Aiden Kim, MIT. The text of the kernels is ours.
 - **Writing many pieces of a recording at once on the graphics card**, cut where nobody speaks: the idea comes from
   [whisper.blood](https://github.com/Heman10x-NGU/whisper.blood) (MIT). None of its code is here.
-- **What each row of an encoder takes of the others, worked out without leaving the registers** (`flow` in
-  `ears_metal/kernels.blood`), and the distances between Parakeet's frames kept from one sound to the next: the ideas come
-  from [transcribe.blood](https://github.com/chocochu/transcribe.blood), by chocochu, MIT, which names whisper.blood for
-  the first. The text of the kernels is ours.
+- **The distances between Parakeet's frames kept from one sound to the next** (`ears_metal/mac.blood`): the idea comes from
+  [transcribe.blood](https://github.com/chocochu/transcribe.blood), by chocochu, MIT. None of its code is here.
 - **Telling people apart** (`ears/who.blood`): NVIDIA's Nemotron 3 Diarization, from its page and from the code published in
   [transformers](https://github.com/huggingface/transformers) (Apache-2.0).
 - **Cohere's design**, in the code Cohere and Hugging Face published in
