@@ -310,7 +310,8 @@ fn Hear.load(g: ears.gguf.Gguf, b: [u8], s: str) -> Hear needs { std.tasks.Tasks
 }
 
 /// The one that only chooses (Granite Speech 5 TurboCTC): a row every 80 ms.
-pub struct Turbo { ear: Hear, blank: u64, names: Vec<str> }
+/// `plain`: are the pieces written as they are read, not as GPT-2 writes them?
+pub struct Turbo { ear: Hear, blank: u64, names: Vec<str>, plain: bool }
 
 pub fn Turbo.hear(m: Turbo, x: [f32]) -> str needs { std.tasks.Tasks } {
     if x.len() < 4 * m.ear.waves.k { return "" }
@@ -318,13 +319,13 @@ pub fn Turbo.hear(m: Turbo, x: [f32]) -> str needs { std.tasks.Tasks } {
     let t = heard.t
     let said: Vec<u64> = []
     for k in ears.fast.ctc_greedy_of(m.ear.ctc.apply(heard.y, t), t, m.ear.ctc.n(), m.blank) { said.push(k.id.to_u64()) }
-    ears.whisper.spelled(m.names, said)
+    if m.plain { ears.teller.words_of(m.names, said) } else { ears.whisper.spelled(m.names, said) }
 }
 
 pub fn Turbo.load(g: ears.gguf.Gguf, b: [u8]) -> Turbo needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let ear = Hear.load(g, b, "stt.granite5_ctc.encoder")?
     if g.pieces.len() < ear.ctc.n() { fail ears.tensors.shape() }
-    Turbo { ear, blank: g.setting("stt.granite5_ctc.blank_id", 0, g.pieces.len() - 1)?, names: g.pieces.clone() }
+    Turbo { ear, blank: g.setting("stt.granite5_ctc.blank_id", 0, g.pieces.len() - 1)?, names: g.pieces.clone(), plain: g.word("tokenizer.ggml.model", "gpt2") != "gpt2" }
 }
 
 /// A look from rows `q` at rows `k`, after which the rows are brought to one size.
