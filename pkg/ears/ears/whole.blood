@@ -10,6 +10,10 @@ const SHORT: u64 = 300
 /// What is heard around a piece, so that its first and last words are understood: 2 s before, 1.5 s after.
 const BEFORE: u64 = 50
 const AFTER: u64 = 38
+/// Where nobody speaks for this long around an end (0.3 s), the voices on the other side help none of its words: only
+/// so much of the silence is heard (0.24 s).
+const CALM: u64 = 8
+const EDGE: u64 = 6
 
 /// The voice detector goes through at least 4 s of sound at a time, after 2 s that get it used to
 /// the voice (in its own steps of 32 ms).
@@ -284,8 +288,10 @@ fn shared(cuts: [(u64, u64)], all: u64) -> Vec<(u64, u64, u64)> {
 
 /// The words from frame `a` to `until`, heard with `before` frames ahead of them, up to a little after `b`.
 fn piece(m: ears.session.Models, x: [f32], speech: [bool], a: u64, b: u64, until: u64, before: u64, lang: u64, beam: u64) -> Vec<ears.text.Word> needs { std.tasks.Tasks } {
+    let before = if calm(speech, a) { std.num.min(before, EDGE) } else { before }
     let from = if a > before { a - before } else { 0 }
-    let (to, tail) = if b + AFTER < speech.len() { (b + AFTER, ears.session.TAIL) } else { last(speech, from) }
+    let after = if calm(speech, b) { EDGE } else { AFTER }
+    let (to, tail) = if b + after < speech.len() { (b + after, ears.session.TAIL) } else { last(speech, from) }
     let (sound, map) = ears.session.without_silence(x[from * FRAME..to * FRAME], speech[from..to], from.to_i64(), tail)
     let out: Vec<ears.text.Word> = []
     if map.len() == 0 { return out }
@@ -298,6 +304,19 @@ fn piece(m: ears.session.Models, x: [f32], speech: [bool], a: u64, b: u64, until
     out
 }
 
+/// Whether a silence of `CALM` frames goes around `at`.
+fn calm(speech: [bool], at: u64) -> bool {
+    let (i, j) = (at, at)
+    while i > 0 && at - i < CALM && !speech[i - 1] { i -= 1 }
+    while j < speech.len() && j - at < CALM && !speech[j] { j += 1 }
+    j - i >= CALM
+}
+
+test "a silence around an end is enough to leave out the other side" {
+    let s: Vec<bool> = []
+    for i in 0..60u64 { s.push(i < 10 || i >= 18 && i < 40 || i >= 47) }
+    assert calm(s, 10) && calm(s, 14) && calm(s, 18) && !calm(s, 9) && !calm(s, 43) && !calm(s, 30)
+}
 test "pieces are cut at the longest silence" {
     let s: Vec<bool> = []
     for i in 0..1500u64 { s.push(i >= 100 && !(i >= 400 && i < 410) && !(i >= 500 && i < 530) && i < 1400) }
