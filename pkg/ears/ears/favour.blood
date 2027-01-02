@@ -4,27 +4,29 @@
 //! that leaves the phrase before its end loses all of it again: only whole phrases count in the end, and a word that merely
 //! begins like one of them is judged by its sound alone. A phrase is followed by its letters, so that it does not matter how the
 //! model cuts it into pieces.
+//!
+//! Phrases that begin alike are one for as long as they are: what a text has begun stays one place or two, were the lists of
+//! twenty trades favoured at once.
 namespace ears.favour
 
 /// What a letter is worth, in the logarithm of a chance. Measured on the words of radiology in French, seven voices: 45 % of them
 /// written right at 0, 68 % at 0.6, 74 % at 1, 76 % at 1.5, where they begin to come where nobody said them.
 pub const LETTER: f32 = 1.0
+/// More letters than that weigh no more: a very long word would be worth losing the rest of the sentence for.
+const MOST: u64 = 12
 /// Shorter phrases are in too many others.
 const LEAST: u64 = 3
 
-/// An output of the model that may come next in a phrase, and how many bytes of it this writes.
+/// An output of the model that may come next, and the place it leads to.
 @derive(Copy)
-struct Next { out: u64, bytes: u64 }
+struct Next { out: u64, place: u64 }
 
-struct Phrase {
-    /// By how many bytes are written already: what may follow, and how many letters that is.
-    next: Vec<Vec<Next>>
-    letters: Vec<u64>
-}
+/// A beginning of phrases: what may follow, by output, how many letters it has, and whether a phrase ends here.
+struct Place { next: Vec<Next>, letters: u64, whole: bool }
 
-/// A phrase being written: how many bytes of it, and how many of its letters were counted for good, by a shorter phrase in it.
+/// A place that a text has reached, and how many of its letters were counted for good, by a shorter phrase in it.
 @derive(Copy, Eq, Show)
-pub struct At { phrase: u64, bytes: u64, paid: u64 }
+pub struct At { place: u64, paid: u64 }
 
 /// What a text has begun of the phrases, and what it would lose by leaving them.
 pub struct Begun { at: Vec<At> = [], pub owed: f32 = 0.0 }
@@ -32,8 +34,10 @@ pub struct Begun { at: Vec<At> = [], pub owed: f32 = 0.0 }
 pub struct Favour {
     /// The language, by its place in the model.
     pub lang: u64
-    phrases: Vec<Phrase>
-    /// By output: the phrases that it begins, and what that is worth.
+    places: Vec<Place>
+    /// How many phrases there are, those behind an apostrophe too.
+    phrases: u64
+    /// By output: the places that it begins with, and what that is worth.
     starts: Vec<Vec<At>>
     worth: Vec<f32>
     letter: f32
@@ -57,7 +61,7 @@ fn elided(code: str, word: str) -> Vec<str> {
 
 /// `outs`: what each output of the model writes in this language. `code`: the language, "fr". `letter`: see `LETTER`.
 pub fn Favour.new(outs: [str], phrases: [str], code: str, lang: u64, letter: f32) -> Favour {
-    let f = Favour { lang, phrases: [], starts: Vec.filled(outs.len(), Vec.new<At>()), worth: Vec.filled<f32>(outs.len(), 0.0), letter }
+    let f = Favour { lang, places: [], phrases: 0, starts: Vec.filled(outs.len(), Vec.new<At>()), worth: Vec.filled<f32>(outs.len(), 0.0), letter }
     // The outputs are looked at once for all the phrases.
     let by = Map.new<str, Vec<u64>>()
     let longest: u64 = 0
@@ -70,72 +74,87 @@ pub fn Favour.new(outs: [str], phrases: [str], code: str, lang: u64, letter: f32
         by.insert(p, same)
     }
     let known = Map.new<str, bool>()
+    let places = Map.new<str, u64>()
     for p in phrases {
         let t = spelled(p)
         if letters_in(t) < LEAST || known.contains(t) { continue }
         known.insert(t.clone(), true)
         // Not every language file has the letters "œ" and "æ".
-        if !f.add(t, 0, by, longest) { t = t.replace("œ", "oe").replace("æ", "ae"); if !f.add(t, 0, by, longest) { continue } }
+        if !f.add(t, 0, by, longest, mut places) { t = t.replace("œ", "oe").replace("æ", "ae"); if !f.add(t, 0, by, longest, mut places) { continue } }
         let bare = t["▁".len()..].clone()
-        for e in elided(code, bare) { let _ = f.add("▁$e$bare", letters_in(e), by, longest) }
+        for e in elided(code, bare) { let _ = f.add("▁$e$bare", letters_in(e), by, longest, mut places) }
     }
+    for i in 0..f.places.len() { f.places[i].next.sort_by({ a, b => if a.out < b.out { .Less } else if b.out < a.out { .Greater } else { .Equal } }) }
     f
 }
 
 /// `free`: the first letters, that count for nothing. False: the model has no way to write it.
-fn Favour.add(mut f: Favour, t: str, free: u64, by: Map<str, Vec<u64>>, longest: u64) -> bool {
+fn Favour.add(mut f: Favour, t: str, free: u64, by: Map<str, Vec<u64>>, longest: u64, mut places: Map<str, u64>) -> bool {
     let n = t.len()
-    let next = Vec.with_capacity<Vec<Next>>(n)
-    let letters: Vec<u64> = []
-    for a in 0..n + 1 { letters.push(if t.is_char_boundary(a) { letters_in(t[..a]).saturating_sub(free) } else { 0 }) }
-    // Only where a piece can end after others from the start.
+    // Only where a piece can end after others from the start: from where, to where, and what writes it.
+    let steps: Vec<(u64, u64)> = []
     let reached = Vec.filled<bool>(n + 1, false)
     reached[0] = true
     for a in 0..n {
-        let here: Vec<Next> = []
-        if reached[a] {
-            for b in a + 1..std.num.min(n, a + longest) + 1 {
-                if !t.is_char_boundary(b) { continue }
-                let same = by.get(t[a..b]) catch { _ => continue }
-                for out in same { here.push(Next { out, bytes: b - a }) }
-                reached[b] = true
-            }
-        }
-        next.push(here)
+        if !reached[a] { continue }
+        for b in a + 1..std.num.min(n, a + longest) + 1 { if t.is_char_boundary(b) && by.contains(t[a..b]) { steps.push((a, b)); reached[b] = true } }
     }
     // What the pieces cannot write to the end is left out.
     if !reached[n] { return false }
-    let phrase = f.phrases.len()
-    for x in next[0] {
-        f.starts[x.out].push(At { phrase, bytes: x.bytes, paid: 0 })
-        f.worth[x.out] = f.worth[x.out].max(letters[x.bytes].to_f32() * f.letter)
+    // The letters that are free make another beginning of the same words.
+    let at = Vec.filled<u64>(n + 1, 0)
+    for b in 1..n + 1 {
+        if !reached[b] { continue }
+        let key = "$free ${t[..b]}"
+        if !places.contains(key) {
+            f.places.push(Place { next: [], letters: std.num.min(letters_in(t[..b]).saturating_sub(free), MOST), whole: false })
+            places.insert(key.clone(), f.places.len() - 1)
+        }
+        at[b] = places.get(key) catch { _ => 0 }
     }
-    f.phrases.push(Phrase { next, letters })
+    for (a, b) in steps {
+        let place = at[b]
+        let same = by.get(t[a..b]) catch { _ => continue }
+        if a > 0 { if !f.places[at[a]].next.any({ x => x.place == place }) { for out in same { f.places[at[a]].next.push(Next { out, place }) } }; continue }
+        for out in same {
+            if f.starts[out].any({ x => x.place == place }) { continue }
+            f.starts[out].push(At { place, paid: 0 })
+            f.worth[out] = f.worth[out].max(f.places[place].letters.to_f32() * f.letter)
+        }
+    }
+    f.places[at[n]].whole = true
+    f.phrases += 1
     true
 }
+/// Where `out` leads from there, if it does.
+fn Place.by(p: Place, out: u64) -> Option<u64> {
+    let (a, z) = (0u64, p.next.len())
+    while a < z { let m = (a + z) / 2; if p.next[m].out < out { a = m + 1 } else { z = m } }
+    if a < p.next.len() && p.next[a].out == out { .Some(p.next[a].place) } else { .None }
+}
 
-pub fn Favour.is_empty(f: Favour) -> bool { f.phrases.is_empty() }
+pub fn Favour.is_empty(f: Favour) -> bool { f.phrases == 0 }
 
 /// What a text has begun once it writes `out` too, and what it gains for good.
 pub fn Favour.after(f: Favour, b: Begun, out: u64) -> (Begun, f32) {
     let all: Vec<At> = []
-    for a in b.at { for x in f.phrases[a.phrase].next[a.bytes] { if x.out == out { all.push(At { phrase: a.phrase, bytes: a.bytes + x.bytes, paid: a.paid }) } } }
+    for a in b.at { if f.places[a.place].by(out) is .Some(place) { all.push(At { place, paid: a.paid }) } }
     for a in f.starts[out] { all.push(a) }
     let (won, paid) = (0u64, 0u64)
     for a in all {
-        let p = f.phrases[a.phrase]
-        if a.bytes == p.next.len() {
-            won = std.num.max(won, p.letters[a.bytes].saturating_sub(a.paid))
-            paid = std.num.max(paid, p.letters[a.bytes])
+        let p = f.places[a.place]
+        if p.whole {
+            won = std.num.max(won, p.letters.saturating_sub(a.paid))
+            paid = std.num.max(paid, p.letters)
         }
     }
     let begun = Begun {}
     let owed: u64 = 0
     for a in all {
-        let p = f.phrases[a.phrase]
-        if a.bytes == p.next.len() { continue }
-        let x = At { phrase: a.phrase, bytes: a.bytes, paid: std.num.max(a.paid, paid) }
-        owed = std.num.max(owed, p.letters[x.bytes].saturating_sub(x.paid))
+        let p = f.places[a.place]
+        if p.next.is_empty() { continue }
+        let x = At { place: a.place, paid: std.num.max(a.paid, paid) }
+        owed = std.num.max(owed, p.letters.saturating_sub(x.paid))
         begun.at.push(x)
     }
     begun.owed = owed.to_f32() * f.letter
@@ -148,7 +167,7 @@ pub fn Favour.weighed(f: Favour, b: Begun, logit: [f32], blank: u64) -> Vec<f32>
     let all = logit.to_vec()
     for k in 0..all.len() { all[k] += f.worth[k] }
     for a in b.at {
-        for x in f.phrases[a.phrase].next[a.bytes] {
+        for x in f.places[a.place].next {
             let (begun, won) = f.after(b, x.out)
             all[x.out] = logit[x.out] + begun.owed + won
         }
@@ -175,6 +194,16 @@ test "a whole phrase counts, however it is cut, and one that is left does not" {
     let g = Favour.new(outs, ["foie", "foie gras"], "fr", 0, 1.0)
     assert near(gained(g, [6, 9]), 8.0) && near(gained(g, [6, 8]), 4.0)
 }
+test "phrases that begin alike are one place, and each still ends by itself" {
+    let outs = ["<blk>", "▁co", "lon", "li", "que", "▁co", "x"]
+    let f = Favour.new(outs, ["colon", "colique", "coli", "colon"], "fr", 0, 1.0)
+    assert f.phrases == 3 && f.starts[1].len() == 1 && f.after(Begun {}, 1).0.at.len() == 1
+    assert near(gained(f, [1, 2]), 5.0) && near(gained(f, [5, 3]), 4.0) && near(gained(f, [1, 3, 4]), 7.0) && near(gained(f, [1, 3, 6]), 4.0)
+}
+test "a very long word weighs no more than a long one" {
+    let f = Favour.new(["<blk>", "▁respons", "abilidad"], ["responsabilidad"], "es", 0, 1.0)
+    assert near(gained(f, [1, 2]), 12.0) && near(f.after(Begun {}, 1).0.owed, 7.0)
+}
 test "a word is known behind an apostrophe" {
     let outs = ["<blk>", "▁l'", "▁d", "’", "épan", "chement", "▁épan", "▁m'"]
     let f = Favour.new(outs, ["Épanchement"], "fr", 0, 1.0)
@@ -183,7 +212,7 @@ test "a word is known behind an apostrophe" {
 }
 test "a letter the model does not have is written with two" {
     let f = Favour.new(["<blk>", "▁coe", "lio", "▁n", "æ", "vus"], ["cœlio", "nævus", "Œdème"], "fr", 0, 1.0)
-    assert near(gained(f, [1, 2]), 6.0) && near(gained(f, [3, 4, 5]), 5.0) && f.phrases.len() == 2
+    assert near(gained(f, [1, 2]), 6.0) && near(gained(f, [3, 4, 5]), 5.0) && f.phrases == 2
 }
 test "each output weighs what it leads to, and silence changes nothing" {
     let outs = ["<blk>", "▁foi", "e", "x"]

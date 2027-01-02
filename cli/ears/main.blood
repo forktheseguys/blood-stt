@@ -248,7 +248,7 @@ fn all(a: [str], done: u64) -> u64 needs { ears.card.Cards, std.sys.Env, std.sys
         std.sys.Process.exit(0)
     }
     if a.len() != 3 && !(a.len() == 4 && a[3].starts_with("who=")) {
-        std.sys.Stdio.eprintln("blood-stt <recognizer> <voice detector> <language detector> [who=<model>]\nblood-stt file <recognizer> <voice detector> [language=fr] [who=<model>] [rms=-20] [offsets=0,427,853] [hotwords=Ada,Lovelace] [beam=8] [lm=<model.tlm> lm_spm=<spm.model> [lm_weight=0.25] [lm_bonus=0.5]] <wav>...\ncard=no: not on the graphics card of a Mac")
+        std.sys.Stdio.eprintln("blood-stt <recognizer> <voice detector> <language detector> [who=<model>]\nblood-stt file <recognizer> <voice detector> [language=fr] [who=<model>] [rms=-20] [offsets=0,427,853] [hotwords=Ada,Lovelace] [modes=development,design,words.txt] [beam=8] [lm=<model.tlm> lm_spm=<spm.model> [lm_weight=0.25] [lm_bonus=0.5]] <wav>...\ncard=no: not on the graphics card of a Mac")
         std.sys.Process.exit(2)
     }
     let (m, guesser) = try { provide { std.tasks.PoolTasks, ears.par.Few(4) } { load(a)? } } catch { e => {
@@ -345,6 +345,11 @@ fn files(a: [str], done: u64) -> Option<u64> needs { ears.card.Cards, std.sys.Fs
     let beam: u64 = 1
     let at: u64 = 0
     let hotwords = Vec.new<str>()
+    let modes = Vec.new<str>()
+    // the words of files given as modes, and then all there are to favour
+    let own = Vec.new<str>()
+    let favoured = Vec.new<str>()
+    let code_then = "-"
     for f in a[2..] {
         if f.starts_with("hotwords=") {
             hotwords.clear()
@@ -352,6 +357,21 @@ fn files(a: [str], done: u64) -> Option<u64> needs { ears.card.Cards, std.sys.Fs
             for part in list.split(",") {
                 let t = part.trim()
                 if !t.is_empty() { hotwords.push(t) }
+            }
+            continue
+        }
+        if f.starts_with("modes=") {
+            modes.clear()
+            own.clear()
+            code_then = "-"
+            for part in f.replace("modes=", "").split(",") {
+                let t = part.trim()
+                if t.is_empty() { continue }
+                // a file of one's own, by its path
+                if t.contains("/") || t.contains("\\") || t.contains(".") {
+                    let text = std.sys.Fs.read_text(t) catch { _ => fail ears.tensors.Wrong { why: "$t: cannot be read" } }
+                    for w in text.replace("\r", "").replace("\n", ",").split(",") { if !w.trim().is_empty() { own.push(w.trim()) } }
+                } else { modes.push(t) }
             }
             continue
         }
@@ -408,6 +428,10 @@ fn files(a: [str], done: u64) -> Option<u64> needs { ears.card.Cards, std.sys.Fs
             continue
         }
         // rather than do as if they were not there
+        if modes.len() + own.len() > 0 {
+            if !m.has_modes() { fail ears.tensors.Wrong { why: "modes= is for TinyASR" } }
+            if who.len() > 0 || offsets.len() > 1 { fail ears.tensors.Wrong { why: "modes= does not go with offsets= or who=" } }
+        }
         if hotwords.len() > 0 {
             if !m.has_hotwords() { fail ears.tensors.Wrong { why: "hotwords= is for TinyASR and the Parakeet and Cohere models" } }
             if beam > 1 || offsets.len() > 1 || who.len() > 0 { fail ears.tensors.Wrong { why: "hotwords= does not go with beam=, offsets= or who=" } }
@@ -434,7 +458,16 @@ fn files(a: [str], done: u64) -> Option<u64> needs { ears.card.Cards, std.sys.Fs
         }
         let words = if offsets.len() <= 1 {
             let shifted = if offsets.len() == 1 && offsets[0] > 0 { ears.voice.pad_front(x, offsets[0]) } else { x }
-            if hotwords.is_empty() { m.words(shifted, code)? } else { m.words_biased(shifted, code, hotwords)? }
+            if code != code_then {
+                // one's own first, then the modes, in the language that is spoken
+                code_then = code.clone()
+                favoured.clear()
+                for w in own { favoured.push(w.clone()) }
+                for w in ears.modes.words(modes, code)? { favoured.push(w.clone()) }
+            }
+            let list = hotwords.clone()
+            for w in favoured { list.push(w.clone()) }
+            if list.is_empty() { m.words(shifted, code)? } else { m.words_biased(shifted, code, list)? }
         } else if given {
             m.voted_lm(x, code, offsets)?
         } else {

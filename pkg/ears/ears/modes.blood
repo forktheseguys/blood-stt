@@ -1,0 +1,44 @@
+//! Lists of words by profession, to favour while TinyASR listens: `words(["development", "design"], "fr")`. Several go
+//! together, with an app's own words too.
+namespace ears.modes
+
+/// The words are parted by commas. `language`: TinyASR's code.
+struct Mode { id: str, language: str, words: str }
+
+/// Each mode, with each language it has words in.
+pub fn all() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in MODES { out.push((m.id.clone(), m.language.clone())) }
+    out
+}
+
+/// The words of `modes` in `language` ("fr"), each once. Fails on a mode that is not there, or has no words in that language.
+pub fn words(modes: [str], language: str) -> Vec<str> fails { ears.tensors.Wrong } {
+    let out: Vec<str> = []
+    let known = Map.new<str, bool>()
+    for id in modes {
+        let found = false
+        for m in MODES {
+            if m.id != id || m.language != language { continue }
+            found = true
+            for w in m.words.split(",") {
+                let small = std.text.lower(w)
+                if !known.contains(small) { known.insert(small, true); out.push(w.clone()) }
+            }
+        }
+        if !found { fail ears.tensors.Wrong { why: if MODES.any({ m => m.id == id }) { "the mode \"$id\" has no words in \"$language\"" } else { "no mode is called \"$id\"" } } }
+    }
+    out
+}
+
+test "modes go together, and a word of two of them is there once" {
+    let (a, b) = (words(["development"], "fr") catch { _ => [] }, words(["design"], "fr") catch { _ => [] })
+    let both = words(["development", "design"], "fr") catch { _ => [] }
+    assert a.len() > 100 && b.len() > 100 && both.len() > a.len() && both.len() < a.len() + b.len()
+    assert both.contains("pull request") && both.contains("crénage")
+}
+test "each list has words, and what is not known is said" {
+    for m in all() { let w = words([m.0.clone()], m.1) catch { _ => Vec.new<str>() }; assert w.len() > 40 }
+    assert refused("poet", "fr") && refused("design", "xx")
+}
+fn refused(mode: str, language: str) -> bool { let _ = words([mode.clone()], language) catch { _ => return true }; false }

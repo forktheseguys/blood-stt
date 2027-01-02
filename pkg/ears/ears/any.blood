@@ -34,6 +34,9 @@ pub fn Model.has_beam(m: Model) -> bool { m.large.len() > 0 && m.large[0].has_be
 /// Can it be given words to favour?
 pub fn Model.has_hotwords(m: Model) -> bool { m.large.len() == 0 || m.large[0].has_hotwords() }
 
+/// Can it be given whole lists of them, those of `ears.modes`? Only tried with TinyASR.
+pub fn Model.has_modes(m: Model) -> bool { m.large.len() == 0 }
+
 /// Attaches a ternary language model: it chooses among the hypotheses of a beam (CTC models), and among the
 /// hearings of `voted` when most of them do not agree.
 pub fn Model.set_lm(mut m: Model, move lm: ears.tlm.Tlm, move spm: ears.tlm.Spm, weight: f32, bonus: f32) {
