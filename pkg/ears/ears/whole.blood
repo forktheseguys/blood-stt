@@ -206,7 +206,8 @@ pub fn timed(m: ears.session.Models, x: [f32], lang: u64, beam: u64) -> Vec<ears
     let f = Found.new(false)
     f.more(m.vad, m.asr.vad_on, m.asr.vad_off, x, x.len() / ears.vad.CHUNK)
     let speech = f.speech
-    let cuts = pieces(speech, std.tasks.Tasks.width())
+    // more of them would be shorter, with as much heard twice around each: the threads left help with these
+    let cuts = pieces(speech, std.num.min(std.tasks.Tasks.width(), 4))
     // One piece uses every processor for itself; many share them.
     let heard: Vec<Vec<ears.text.Word>> = if cuts.len() < 2 { [piece(m, x, speech, 0, speech.len(), speech.len(), BEFORE, lang, beam)] } else {
         std.tasks.par_map_dynamic(shared(cuts, speech.len()), 1) { c => piece(m, x, speech, c.0, c.1, c.2, BEFORE, lang, beam) }

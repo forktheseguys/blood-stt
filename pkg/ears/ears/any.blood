@@ -18,7 +18,7 @@ pub fn open(path: str, vad: [u8]) -> Model needs { ears.card.Cards, std.sys.Fs, 
 }
 
 /// GGUF files and those of whisper.cpp are the larger ones, by their names: nobody packs or renames them.
-fn is_large(path: str) -> bool { path.ends_with(".gguf") || path.ends_with(".bin") }
+pub fn is_large(path: str) -> bool { path.ends_with(".gguf") || path.ends_with(".bin") }
 
 /// Can it hear this language? The larger models are given it as it is: most do without.
 pub fn Model.knows(m: Model, code: str) -> bool { m.large.len() > 0 || ears.voice.language_of(m.tiny[0], code) is .Some(_) }

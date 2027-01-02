@@ -229,6 +229,9 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std
     let _ = provide { ears.card.Cards.No } { all(a, done) }
 }
 
+/// How many threads hear files: TinyASR's small pieces still gain from the slower cores of a Mac.
+fn threads(model: str) -> u64 needs { std.tasks.Tasks } { if ears.any.is_large(model) { 4 } else { std.num.max(std.num.min(std.tasks.Tasks.width(), 8), 4) } }
+
 /// Everything but the first `done` files. It comes back only when the graphics card gave up: how many files are done.
 fn all(a: [str], done: u64) -> u64 needs { ears.card.Cards, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Threads } {
     if a.len() == 1 && a[0] == "--version" {
@@ -236,7 +239,7 @@ fn all(a: [str], done: u64) -> u64 needs { ears.card.Cards, std.sys.Env, std.sys
         std.sys.Process.exit(0)
     }
     if a.len() > 3 && a[0] == "file" {
-        let left = try { provide { std.tasks.PoolTasks, ears.par.Few(4) } { files(a[1..], done)? } } catch { e => {
+        let left = try { provide { std.tasks.PoolTasks } { provide { ears.par.Few(threads(a[1])) } { files(a[1..], done)? } } } catch { e => {
             std.sys.Stdio.eprintln(e.why)
             std.sys.Process.exit(1)
             return 0
