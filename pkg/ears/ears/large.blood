@@ -84,7 +84,7 @@ fn load(b: [u8], path: str) -> Kind needs { ears.card.Cards, std.tasks.Tasks } f
     let g = if ears.ggml.known(b) { ears.ggml.parse(b)? } else { ears.gguf.Gguf.parse(b)? }
     g.path = path.clone()
     let name = g.word("general.architecture", "")
-    if name.starts_with("parakeet") || name == "gigaam" { return .Fast(ears.fast.Fast.load(g, b)?) }
+    if name.starts_with("parakeet") || name == "canary-ctc" || name == "gigaam" { return .Fast(ears.fast.Fast.load(g, b)?) }
     if name == "whisper" { return .Whisper(ears.whisper.Whisper.load(g, b)?) }
     if name == "canary" { return .Canary(ears.canary.Canary.load(g, b)?) }
     if name == "cohere_asr" { return .Canary(ears.canary.Canary.cohere(g, b)?) }

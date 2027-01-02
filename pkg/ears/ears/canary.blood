@@ -72,6 +72,11 @@ pub fn Canary.hear(m: Canary, x: [f32], language: str) -> str needs { ears.card.
 fn Canary.told(m: Canary, language: str) -> Vec<u64> {
     let l = if m.knows(language) { language.clone() } else { "en" }
     let out: Vec<u64> = []
+    if m.find("<|startofcontext|>") is .None {
+        // the first Canary
+        for k in ["<|startoftranscript|>", "<|$l|>", "<|transcribe|>", "<|$l|>", "<|pnc|>"] { if m.find(k) is .Some(id) { out.push(id) } }
+        return out
+    }
     for k in [m.lead.clone(), "<|startofcontext|>", "<|startoftranscript|>", "<|emo:undefined|>", "<|$l|>", "<|$l|>", "<|pnc|>", "<|noitn|>", "<|notimestamp|>", "<|nodiarize|>"] {
         if m.find(k) is .Some(id) { out.push(id) }
     }
@@ -126,7 +131,8 @@ pub fn Canary.load(g: ears.gguf.Gguf, b: [u8]) -> Canary needs { ears.card.Cards
     let ear = ears.fast.Ear.load(g, b, "stt.canary.encoder")?
     let d = g.setting("stt.canary.decoder.d_model", 32, 4096)?
     let bridged = g.has("enc.proj.weight")
-    if d != ear.d && !bridged || g.word("stt.canary.tokenizer.prompt_format", "") != "canary2" || g.word("stt.canary.decoder.activation", "relu") != "relu" {
+    let asks = g.word("stt.canary.tokenizer.prompt_format", "")
+    if d != ear.d && !bridged || asks != "canary2" && asks != "canary" || g.word("stt.canary.decoder.activation", "relu") != "relu" {
         fail ears.tensors.Wrong { why: "model file: not a Canary known here" }
     }
     let all = g.setting("stt.canary.decoder.vocab_size", 100, 1 << 20)?

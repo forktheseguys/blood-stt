@@ -66,6 +66,21 @@ const NAMES: [(str, str); 21] = [
     ("encoder.blk.", "enc.blocks."),
     ("preproc.", "frontend."),
 ]
+/// The same for those of CrispASR. Other models have parts of these names too: only for Parakeet.
+const CRISP: [(str, str); 12] = [
+    ("parakeet.ff_dim", "stt.parakeet.encoder.d_ff"),
+    ("parakeet.n_mels", "stt.frontend.num_mels"),
+    ("parakeet.pred_hidden", "stt.parakeet.predictor.hidden"),
+    ("parakeet.pred_layers", "stt.parakeet.predictor.n_layers"),
+    ("parakeet.joint_hidden", "stt.parakeet.joint.hidden"),
+    ("parakeet.n_tdt_durations", "stt.parakeet.joint.num_extra_outputs"),
+    ("parakeet.blank_id", "tokenizer.ggml.blank_token_id"),
+    ("parakeet.", "stt.parakeet.encoder."),
+    ("encoder.pre.", "enc.pre_encode."),
+    ("encoder.layers.", "enc.blocks."),
+    ("decoder.embed.", "pred.embed."),
+    ("decoder.lstm.", "pred.lstm."),
+]
 /// The same, further inside a layer's names.
 const INSIDE: [(str, str); 10] = [
     (".attn.q.", ".attn.linear_q."),
@@ -80,13 +95,24 @@ const INSIDE: [(str, str); 10] = [
     (".w_hh", ".Wh.weight"),
 ]
 
-fn usual(k: str) -> str {
+/// `crisp`: is it a Parakeet, whose file may be CrispASR's?
+pub fn usual(k: str, crisp: bool) -> str {
+    if crisp {
+        if k.starts_with("canary_ctc.") { return usual("parakeet.${k[11..]}", true) }
+        if k == "ctc.weight" || k == "ctc.bias" { return "ctc.out${k[3..]}" }
+    }
     for n in NAMES {
         if !k.starts_with(n.0) { continue }
         let out = "${n.1}${k[n.0.len()..]}"
         for i in INSIDE { out = out.replace(i.0, i.1) }
         return out
     }
+    if crisp { for n in CRISP {
+        if !k.starts_with(n.0) { continue }
+        let out = "${n.1}${k[n.0.len()..]}"
+        for i in INSIDE { out = out.replace(i.0, i.1) }
+        return out
+    } }
     if k.ends_with(".Wx") || k.ends_with(".Wh") { "$k.weight" } else { k.clone() }
 }
 
@@ -134,11 +160,14 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
     let lists = Map.new<str, Vec<u64>>()
     let words = Map.new<str, Vec<str>>()
     let pieces = Vec.new<str>()
+    let crisp = false
     for _ in 0..settings {
-        let k = usual(text(b, mut r)?)
+        let k = usual(text(b, mut r)?, crisp)
         let kind = r.word(b)?
         if kind == TEXT {
-            texts.insert(k, text(b, mut r)?)
+            let v = text(b, mut r)?
+            if k == "general.architecture" { crisp = v == "parakeet" || v == "canary-ctc" }
+            texts.insert(k, v)
         } else if kind == LIST {
             let of = r.word(b)?
             let n = long(b, mut r)?
@@ -162,9 +191,14 @@ pub fn Gguf.parse(b: [u8]) -> Gguf fails { ears.tensors.Wrong } {
             if number(b, at, kind) is .Some(v) { num.insert(k, v) }
         }
     }
+    // CrispASR's do not say how the words are chosen
+    if num.contains("stt.parakeet.encoder.d_model") && !texts.contains("stt.parakeet.head_kind") {
+        let head = if !num.contains("stt.parakeet.joint.hidden") { "ctc" } else if (num.get("stt.parakeet.joint.num_extra_outputs") ?? 0.0) > 0.0 { "tdt" } else { "rnnt" }
+        texts.insert("stt.parakeet.head_kind", head)
+    }
     let t = Map.new<str, Tensor>()
     for _ in 0..tensors {
-        let k = usual(text(b, mut r)?)
+        let k = usual(text(b, mut r)?, crisp)
         let dims = r.word(b)?
         let n: u64 = 1
         let cols: u64 = 1

@@ -82,7 +82,7 @@ pub fn Listener.hear(m: Listener, x: [f32], language: str) -> ears.whisper.Said 
 }
 
 /// The words without when they were said and by whom: "[0.48][S01] Hello.[1.2]" is "Hello.".
-fn said(text: str) -> str {
+pub fn said(text: str) -> str {
     let out = ""
     let held = ""
     let inside = false

@@ -45,6 +45,8 @@
   </tr>
 </table>
 
+Many more models run on the processor: Voxtral, Qwen3-ASR, GigaAM, Moonshine, Granite Speech, SenseVoice, Nemotron and others. [The whole list](MODELS.md).
+
 <a id="next-to-the-original"></a>
 
 <br />
@@ -351,6 +353,7 @@ out/blood-stt file parakeet-tdt-0.6b-v3-Q4_K_M.gguf silero_vad.onnx.gz voice.wav
 | TinyASR | `.tzf`, `.tzf.gz` | [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models) |
 | Cohere Transcribe, Parakeet, Canary | `.gguf` | [handy-computer](https://huggingface.co/handy-computer) |
 | Whisper | `.gguf`, and `.bin` of whisper.cpp | [handy-computer](https://huggingface.co/handy-computer), [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp) |
+| The others | `.gguf` | [MODELS.md](MODELS.md) |
 
 ### In your app
 
