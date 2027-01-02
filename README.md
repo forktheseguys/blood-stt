@@ -347,6 +347,8 @@ out/blood-stt file parakeet-tdt-0.6b-v3-Q4_K_M.gguf silero_vad.onnx.gz voice.wav
 
 `hotwords=Fauchelevent,Shahrazad` favours names and words you expect, with TinyASR, Parakeet and Cohere Transcribe. It is by [Adon Metcalfe](https://github.com/adonm). Keep to those that may well be said: a long list costs a few words elsewhere.
 
+`modes=development,design` favours the words of a profession, or of several at once, with TinyASR, in the language given by `language=`: English or French for now. The lists are in [`pkg/ears/modes`](pkg/ears/modes): `bailiff`, `building-inspection`, `cardiology`, `construction`, `dentistry`, `design`, `development`, `finance`, `general-practice`, `insurance`, `law`, `notary`, `nursing`, `pathology`, `physiotherapy`, `police`, `psychiatry`, `radiology`, `social-work`, `surgery`, `veterinary`. A path instead of a name, `modes=design,./words.txt`, brings a list of your own, with commas or line breaks between the words, in any language. `hotwords=` adds to both. In Blood, `ears.modes.words(["development", "design"], "fr")` gives the words, for `Model.words_biased`.
+
 | Engine | Files it reads | Where they are |
 | --- | --- | --- |
 | TinyASR | `.tzf`, `.tzf.gz` | [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models) |
