@@ -13,10 +13,11 @@ pub enum More {
     Editor(ears.granite.Editor)
     CanaryQwen(ears.qwen.CanaryQwen)
     Listener(ears.listener.Listener)
+    Realtime(ears.listener.Realtime)
 }
 
 /// Is the model of this name here?
-pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" || name == "sensevoice" || name == "funasr_nano" || name == "medasr" || name == "moonshine_streaming" || name == "granite_speech5_ctc" || name == "granite_speech" || name == "granite_speech_nar" || name == "canary_qwen" || name == "voxtral" || name == "moss" }
+pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" || name == "sensevoice" || name == "funasr_nano" || name == "medasr" || name == "moonshine_streaming" || name == "granite_speech5_ctc" || name == "granite_speech" || name == "granite_speech_nar" || name == "canary_qwen" || name == "voxtral" || name == "moss" || name == "voxtral_realtime" }
 
 pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { ears.card.Cards, std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let name = g.word("general.architecture", "")
@@ -30,6 +31,7 @@ pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { ears.card.Cards, st
     if name == "granite_speech" { return .Granite(ears.granite.Granite.load(g, b)?) }
     if name == "granite_speech_nar" { return .Editor(ears.granite.Editor.load(g, b)?) }
     if name == "canary_qwen" { return .CanaryQwen(ears.qwen.CanaryQwen.load(g, b)?) }
+    if name == "voxtral_realtime" { return .Realtime(ears.listener.Realtime.load(g, b)?) }
     if name == "voxtral" || name == "moss" { return .Listener(ears.listener.Listener.load(g, b)?) }
     fail ears.tensors.Wrong { why: "model file: $name is not a model known here" }
 }
@@ -47,6 +49,7 @@ pub fn More.hear(m: More, x: [f32], language: str) -> ears.whisper.Said needs { 
         .Editor(k) => ears.whisper.Said { text: k.hear(x), language: "" }
         .CanaryQwen(k) => ears.whisper.Said { text: k.hear(x), language: "en" }
         .Listener(k) => k.hear(x, language)
+        .Realtime(k) => k.hear(x)
         .Live(k) => ears.whisper.Said { text: k.hear(x), language: "en" }
     }
 }

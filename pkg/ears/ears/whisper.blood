@@ -50,8 +50,8 @@ struct Ear {
 @derive(std.Default)
 pub struct Said { pub text: str = "", pub language: str = "" }
 
-/// The bands of the sound every 10 ms, for `n` frames, silence past its end.
-pub fn listen(waves: ears.linear.Packed, all: [ears.fast.Band], x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+/// How loud each band is in each of `n` frames, as powers of ten.
+pub fn loud(waves: ears.linear.Packed, all: [ears.fast.Band], x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let bins = all.len()
     let out = Vec.filled<f32>(n * bins, 0.0)
     let b = ears.par.block(n, n * FFT * (FFT + 2))
@@ -81,6 +81,12 @@ pub fn listen(waves: ears.linear.Packed, all: [ears.fast.Band], x: [f32], n: u64
             }
         }
     } })
+    out
+}
+
+/// The bands of the sound every 10 ms, for `n` frames, silence past its end.
+pub fn listen(waves: ears.linear.Packed, all: [ears.fast.Band], x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = loud(waves, all, x, n)
     let least = ears.num.largest(out) - 8.0
     ears.num.map8(mut out, { v => (ears.num.max8(v, std.simd.f32x8.splat(least)) + std.simd.f32x8.splat(4.0)) * std.simd.f32x8.splat(0.25) })
     out

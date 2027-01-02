@@ -61,6 +61,8 @@ pub struct Teller {
     pub sharp: f32,
     /// Does a row look at what comes after it too?
     pub both: bool,
+    /// How many rows, itself included, a row of a whole sound looks at (0: all of those before).
+    pub view: u64,
 }
 
 /// What a layer knows: for each head, the keys and values of what was written; those of the sound.
@@ -144,7 +146,9 @@ fn Look.own(s: Look, m: Teller, x: [f32], n: u64, by: [f32], mut seen: Seen) -> 
             for j in 0..r {
                 // not what comes after it
                 let to = if m.both { all } else { all - n + i + j + 1 }
-                ears.num.softmax(mut a[j * all..j * all + to])
+                let from = if m.view > 0 && to > m.view { to - m.view } else { 0 }
+                for p in j * all..j * all + from { a[p] = 0.0 }
+                ears.num.softmax(mut a[j * all + from..j * all + to])
                 for p in j * all + to..(j + 1) * all { a[p] = 0.0 }
             }
             v.run(a, r, [], mut o[(z * n + i) * e..(z * n + i + r) * e])
@@ -233,6 +237,11 @@ fn Teller.pass(m: Teller, mut desk: Desk, rows: [f32], n: u64) -> Vec<f32> needs
     x
 }
 
+/// What goes through the second half of layer `l` is made larger by 1 + `by`.
+pub fn Teller.lean(mut m: Teller, l: u64, by: [f32]) {
+    for j in 0..m.d { m.blocks[l].norm.w[j] *= 1.0 + by[j] }
+}
+
 /// How likely each piece is, for each of `n` rows.
 pub fn Teller.each(m: Teller, y: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     if m.out.len() > 0 { m.out[0].apply(y, n) } else { m.pieces.apply(y, n) }
@@ -318,6 +327,7 @@ pub fn Teller.load(g: ears.gguf.Gguf, b: [u8], k: str, last: str, pieces: str, o
         adds: 1.0,
         sharp: 0.0,
         both: false,
+        view: 0,
     }
 }
 
