@@ -1,0 +1,106 @@
+//! Reading bit by bit, for the sounds that come packed. Past the end, all is zero: a damaged file gives a wrong sound, never more.
+namespace ears.bits
+
+/// The highest bit of a byte comes first.
+pub struct Bits { pub b: [u8], pub at: u64 }
+
+pub fn Bits.of(b: [u8]) -> Bits { Bits { b, at: 0 } }
+/// How many bits there are.
+pub fn Bits.len(r: Bits) -> u64 { r.b.len() * 8 }
+/// Were more bits read than there are?
+pub fn Bits.over(r: Bits) -> bool { r.at > r.b.len() * 8 }
+
+/// The next `n` bits, 32 at most, left where they are.
+@inline
+pub fn Bits.peek(r: Bits, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let i = r.at >> 3
+    let v: u64 = 0
+    if i + 5 <= r.b.len() {
+        v = (r.b[i].to_u64() << 32) | (r.b[i + 1].to_u64() << 24) | (r.b[i + 2].to_u64() << 16) | (r.b[i + 3].to_u64() << 8) | r.b[i + 4].to_u64()
+    } else { for k in 0u64..5 { v = (v << 8) | (if i + k < r.b.len() { r.b[i + k].to_u64() } else { 0 }) } }
+    (v >> (40 - (r.at & 7) - n)) & ((1 << n) - 1)
+}
+@inline
+pub fn Bits.take(mut r: Bits, n: u64) -> u64 {
+    let v = r.peek(n)
+    r.at += n
+    v
+}
+@inline
+pub fn Bits.flag(mut r: Bits) -> bool { r.take(1) == 1 }
+/// The same, for a number that can be below zero.
+@inline
+pub fn Bits.signed(mut r: Bits, n: u64) -> i64 {
+    if n == 0 { return 0 }
+    let v = r.take(n)
+    if v >> (n - 1) == 1 { v.to_i64() - (1u64 << n).to_i64() } else { v.to_i64() }
+}
+/// How many zeros come before the next one, which is read too. `most`, when there are no fewer.
+pub fn Bits.zeros(mut r: Bits, most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most {
+        let v = r.peek(32)
+        if v == 0 {
+            if r.over() { return most }
+            n += 32; r.at += 32
+            continue
+        }
+        let k: u64 = 0
+        while (v >> (31 - k)) & 1 == 0 { k += 1 }
+        r.at += k + 1
+        return std.num.min(n + k, most)
+    }
+    most
+}
+
+/// Words of bits, each told from the others by its first bits: `codes[i]` is the word of `i`, `lens[i]` its length, 0 for none.
+pub struct Words {
+    /// By the next `FIRST` bits: the word and its length, `length << 24 | word`; 0 when it is a longer one.
+    fast: Vec<u32>
+    /// The longer ones, each put at the top of 32 bits, in order; then its length and its word.
+    long: Vec<(u32, u32, u32)>
+}
+const FIRST: u64 = 10
+
+pub fn Words.new(codes: [u32], lens: [u8]) -> Words {
+    let w = Words { fast: Vec.filled<u32>(1 << FIRST, 0), long: [] }
+    for i in 0..codes.len() {
+        let n = lens[i].to_u64()
+        if n == 0 || n > 32 { continue }
+        if n <= FIRST {
+            let from = codes[i].to_u64() << (FIRST - n)
+            for k in from..std.num.min(from + (1 << (FIRST - n)), 1 << FIRST) { w.fast[k] = (n.to_u32() << 24) | i.to_u32() }
+        } else { w.long.push((codes[i] << (32 - n).to_u32(), n.to_u32(), i.to_u32())) }
+    }
+    w.long.sort_by({ a, b => a.0.cmp(b.0) })
+    w
+}
+/// The next word; none when it is not one of them.
+pub fn Words.next(w: Words, mut r: Bits) -> Option<u64> {
+    let f = w.fast[r.peek(FIRST)]
+    if f != 0 { r.at += (f >> 24).to_u64(); return .Some((f & 0xff_ffff).to_u64()) }
+    let v = r.peek(32)
+    let (low, high) = (0u64, w.long.len())
+    while low < high {
+        let m = (low + high) / 2
+        if w.long[m].0.to_u64() <= v { low = m + 1 } else { high = m }
+    }
+    if low == 0 { return .None }
+    let (top, n, i) = w.long[low - 1]
+    if (top.to_u64() ^ v) >> (32 - n).to_u64() != 0 { return .None }
+    r.at += n.to_u64()
+    .Some(i.to_u64())
+}
+
+test "bits come highest first, and zeros after the end" {
+    let r = Bits.of([0xa5u8, 0x0f, 0xff])
+    assert r.take(3) == 5 && r.signed(3) == 1 && r.take(10) == 0x10f && r.take(12) == 0xff0 && r.over()
+    let z = Bits.of([0u8, 0, 0, 0, 0, 1])
+    assert z.zeros(100) == 47 && z.zeros(9) == 9
+}
+test "words of bits" {
+    let w = Words.new([0u32, 2, 6, 0xfff], [1u8, 2, 3, 12])
+    let r = Bits.of([0b01011011u8, 0b11111111, 0b11000000])
+    assert w.next(mut r) == .Some(0) && w.next(mut r) == .Some(1) && w.next(mut r) == .Some(2) && w.next(mut r) == .Some(3)
+}

@@ -1,0 +1,55 @@
+//! The sound of a file that this program does not read by itself, through one that the computer may have: `ffmpeg`, or
+//! `afconvert`, which every Mac has.
+namespace ears.others
+
+/// The sound of a file of any format, as mono 16 kHz floats.
+pub fn sound(path: str) -> Vec<f32> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { ears.tensors.Wrong } {
+    ears.voice.sound(path) catch { e => {
+        if !(std.sys.Fs.exists(path) catch { _ => false }) { fail e }
+        let ffmpeg = std.sys.which("ffmpeg", .AllowScripts)
+        if ffmpeg is .Some(at) {
+            let c = std.sys.command(at)
+            c.args = ["-nostdin", "-v", "quiet", "-i", "file:$path", "-map", "0:a:0", "-f", "wav", "-ac", "1", "-ar", "16000", "-c:a", "pcm_f32le", "-"]
+            if heard(said(c)) is .Some(x) { return x }
+        }
+        if std.os.target() == .MacOs {
+            let room = folder()
+            std.sys.Fs.create_dir_mode(room, 448) catch { _ => fail e }
+            let c = std.sys.command("/usr/bin/afconvert")
+            c.args = ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path.clone(), "$room/sound.wav"]
+            let _ = said(c)
+            let b: Vec<u8> = std.sys.Fs.read("$room/sound.wav") catch { _ => [] }
+            std.sys.Fs.remove_tree(room) catch { _ => {} }
+            if heard(b) is .Some(x) { return x }
+        }
+        if ffmpeg is .None { fail ears.tensors.Wrong { why: "${e.why} (with ffmpeg on this computer, many more formats are read)" } }
+        fail e
+    } }
+}
+
+fn heard(b: [u8]) -> Option<Vec<f32>> {
+    let x = ears.sounds.read(b) catch { _ => return .None }
+    if x.len() == 0 { .None } else { .Some(x) }
+}
+
+/// A folder of our own, which nobody else can guess or read.
+fn folder() -> str needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let at = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    "$at/blood-stt-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+}
+
+/// All that a program writes.
+fn said(c: std.sys.Command) -> Vec<u8> needs { std.sys.Clock, std.sys.Process } {
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) catch { _ => return [] }
+    child.close_stdin()
+    let (all, some): (Vec<u8>, std.bytes.Bytes) = ([], std.bytes.Bytes.new())
+    loop {
+        some.clear()
+        // ten minutes without a word: it is stuck
+        let n = child.read_stdout_within(mut some, 600000000000) catch { _ => 0 }
+        if n == 0 { break }
+        for x in some.view_of() { all.push(x) }
+    }
+    let _ = try child.close()
+    all
+}

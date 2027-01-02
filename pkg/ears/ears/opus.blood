@@ -1,0 +1,180 @@
+//! Opus, as one voice at 16 kHz: the sound of WhatsApp, Telegram, Discord, YouTube... Written after libopus (Xiph.Org and others, BSD) and RFC 6716.
+//!
+//! SILK is for speech, CELT for music; both together above 8 kHz, which is more than what is heard here.
+namespace ears.opus
+
+const SPEECH: u64 = 1
+const BOTH: u64 = 2
+const MUSIC: u64 = 3
+
+struct One { silk: ears.silk.Silk, celt: ears.celt.Celt, was: u64, helped: bool }
+
+pub struct Opus {
+    /// How many values, at 48 kHz, come before the sound itself.
+    pub skip: u64
+    gain: f32
+    /// Each with how many channels it stands for.
+    all: Vec<(One, u64)>
+}
+
+/// What comes first, after "OpusHead" or in an MP4, where numbers are the other way round.
+pub fn Opus.new(head: [u8]) -> Option<Opus> {
+    if head.len() < 10 { return .None }
+    let big = head[0] == 0
+
+    let (chans, g) = (head[1].to_u64(), if big { (head[8].to_i64() << 8) | head[9].to_i64() } else { (head[9].to_i64() << 8) | head[8].to_i64() })
+    if g >= 32768 { g -= 65536 }
+    let (many, pairs) = (1u64, if chans == 2 { 1u64 } else { 0 })
+    if head.len() >= 13 && head[10] != 0 { many = head[11].to_u64(); pairs = head[12].to_u64() }
+    if many == 0 || many > 64 || pairs > many { return .None }
+    let o = Opus { skip: if big { (head[2].to_u64() << 8) | head[3].to_u64() } else { (head[3].to_u64() << 8) | head[2].to_u64() }, gain: (g.to_f64() / 5120.0 * 3.321928094887362).exp2().to_f32(), all: [] }
+    for i in 0..many { o.all.push((One { silk: ears.silk.Silk.new(), celt: ears.celt.Celt.new(), was: 0, helped: false }, if i < pairs { 2 } else { 1 })) }
+    .Some(o)
+}
+
+/// How long the piece at `at` is, and where it starts.
+fn size(b: [u8], at: u64) -> Option<(u64, u64)> {
+    if at >= b.len() { return .None }
+    let n = b[at].to_u64()
+    if n < 252 { return .Some((n, at + 1)) }
+    if at + 1 >= b.len() { return .None }
+    .Some((n + 4 * b[at + 1].to_u64(), at + 2))
+}
+/// The parts of a packet, and where it ends; `told`, when it says its own length.
+fn parts(b: [u8], told: bool) -> Option<(Vec<(u64, u64)>, u64)> {
+    if b.len() == 0 { return .None }
+    let (at, end, sizes): (u64, u64, Vec<u64>) = (1, b.len(), [])
+    match b[0] & 3 {
+        0 => {
+            if told { let (n, next) = size(b, at)?; at = next; sizes.push(n) } else { sizes.push(end - at) }
+        }
+        1 => {
+            let n = (end - at) / 2
+            if told { let (k, next) = size(b, at)?; at = next; n = k }
+            sizes.push(n); sizes.push(n)
+        }
+        2 => {
+            let (n, next) = size(b, at)?
+            at = next
+            sizes.push(n)
+            if told { let (k, next) = size(b, at)?; at = next; sizes.push(k) } else {
+                if at + n > end { return .None }
+                sizes.push(end - at - n)
+            }
+        }
+        _ => {
+            if at >= end { return .None }
+            let (head, pad) = (b[at].to_u64(), 0u64)
+            let many = head & 63
+            at += 1
+            if many == 0 || many > 48 { return .None }
+            if head & 64 != 0 {
+                while true {
+                    if at >= end { return .None }
+                    let p = b[at].to_u64()
+                    at += 1
+                    pad += std.num.min(p, 254)
+                    if p < 255 { break }
+                }
+            }
+            if !told { if at + pad > end { return .None }; end -= pad }
+            if head & 128 != 0 {
+                let sum: u64 = 0
+                for _ in 1..many { let (n, next) = size(b, at)?; at = next; sizes.push(n); sum += n }
+                if told { let (k, next) = size(b, at)?; at = next; sizes.push(k) } else {
+                    if at + sum > end { return .None }
+                    sizes.push(end - at - sum)
+                }
+            } else {
+                let n = (end - at) / many
+                if told { let (k, next) = size(b, at)?; at = next; n = k }
+                for _ in 0..many { sizes.push(n) }
+            }
+            if told {
+                let sum: u64 = 0
+                for n in sizes { sum += n }
+                let out: Vec<(u64, u64)> = []
+                let from = at
+                for n in sizes { out.push((from, from + n)); from += n }
+                if from + pad > end { return .None }
+                return .Some((out, from + pad))
+            }
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    for n in sizes {
+        if at + n > end { return .None }
+        out.push((at, at + n))
+        at += n
+    }
+    .Some((out, at))
+}
+
+/// From `a` to `b`, over 2.5 thousandths of a second.
+fn fade(a: f32, b: f32, i: u64, rise: [f32]) -> f32 { let w = rise[3 * i] * rise[3 * i]; w * b + (1.0 - w) * a }
+
+/// A part: `n` values at 48 kHz.
+fn One.part(mut o: One, b: [u8], kind: u64, band: u64, n: u64, chans: u64, mut out: Vec<f32>) {
+    let (from, ms) = (out.len(), n / 48)
+    let lm: u64 = if n == 120 { 0 } else if n == 240 { 1 } else if n == 480 { 2 } else { 3 }
+    if b.len() <= 1 {
+        if kind == MUSIC { o.celt.miss(lm, mut out) } else { o.silk.miss(ms, mut out) }
+        return
+    }
+    let end: u64 = [13u64, 17, 17, 19, 21][band]
+    if kind == MUSIC {
+        if o.was != 0 && o.was != MUSIC && !o.helped { o.celt.reset() }
+        o.celt.part(b, chans, lm, end, mut out)
+        o.was = MUSIC; o.helped = false
+        return
+    }
+    if o.was == MUSIC { o.silk.reset() }
+    let r = ears.ranges.Range.of(b)
+    o.silk.part(mut r, chans, if kind == BOTH { 16 } else { [8u64, 12, 16, 16, 16][band] }, ms, mut out)
+    // on the way from one half to the other, 5 thousandths of a second are there as both
+    let (helps, first) = (false, false)
+    if r.tell() + 17 + (if kind == BOTH { 20 } else { 0 }) <= (b.len() * 8).to_i64() {
+        helps = if kind == BOTH { r.rare(12) } else { true }
+        if helps {
+            first = r.rare(1)
+            let used = if kind == BOTH { 0 } else { ((r.tell() + 7) >> 3).to_u64() }
+            let more = if kind == BOTH { r.even(256) + 2 } else { b.len() - std.num.min(used, b.len()) }
+            if more > b.len() || ((b.len() - more) * 8).to_i64() < r.tell() { helps = false } else {
+                if !first { o.celt.reset() }
+                let x: Vec<f32> = []
+                o.celt.part(b[b.len() - more..], chans, 1, end, mut x)
+                let rise = o.celt.rise.clone()
+                if !first {
+                    let at = out.len() - 40
+                    for i in 0u64..40 { out[at + i] = fade(out[at + i], x[40 + i], i, rise) }
+                } else if o.was != SPEECH || o.helped {
+                    for i in 0u64..40 {
+                        out[from + i] = x[i]
+                        out[from + 40 + i] = fade(x[40 + i], out[from + 40 + i], i, rise)
+                    }
+                }
+            }
+        }
+    }
+    o.was = kind
+    o.helped = helps && !first
+}
+
+/// Reads a packet, and adds what it lets hear to `out`.
+pub fn Opus.packet(mut o: Opus, p: [u8], mut out: Vec<f32>) {
+    let (from, at, sum, last): (u64, u64, u64, u64) = (out.len(), 0, 0, o.all.len() - 1)
+    for (_, n) in o.all { sum += n }
+    for i in 0..o.all.len() {
+        if at >= p.len() { break }
+        let b = p[at..]
+        let (list, end) = parts(b, i < last) ?? break
+        at += end
+        let c = (b[0] >> 3).to_u64()
+        let (kind, band, n) = if c < 12 { (SPEECH, c / 4, [480u64, 960, 1920, 2880][c & 3]) } else if c < 16 { (BOTH, 3 + (c - 12) / 2, [480u64, 960][c & 1]) } else { (MUSIC, [0u64, 2, 3, 4][(c - 16) / 4], 120u64 << (c & 3)) }
+        if list.len() * n > 5760 { break }
+        let x: Vec<f32> = []
+        for (a, z) in list { o.all[i].0.part(b[a..z], kind, band, n, if b[0] & 4 != 0 { 2 } else { 1 }, mut x) }
+        let g = o.gain * o.all[i].1.to_f32() / sum.to_f32()
+        for k in 0..x.len() { if from + k < out.len() { out[from + k] += g * x[k] } else { out.push(g * x[k]) } }
+    }
+}

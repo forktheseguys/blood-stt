@@ -1,0 +1,124 @@
+//! From the strength of each pitch to the sound (inverse MDCT), for the sizes the packed sounds have.
+namespace ears.cosines
+
+/// A step of the Fourier transform: how many are put together, how many already were, and by how much each is turned.
+struct Step { p: u64, done: u64, turn: Vec<(f32, f32)> }
+
+/// For `n` pitches, an even number made of 2, 3 and 5.
+pub struct Cosines { pub n: u64, steps: Vec<Step>, turn: Vec<(f32, f32)>, a: Vec<(f32, f32)>, b: Vec<(f32, f32)> }
+
+fn turned(part: f64) -> (f32, f32) { let a = -2.0 * std.f64.PI * part; (a.cos().to_f32(), a.sin().to_f32()) }
+
+pub fn Cosines.new(n: u64) -> Cosines {
+    let half = n / 2
+    let steps: Vec<Step> = []
+    let (done, left) = (1u64, half)
+    for p in [4u64, 2, 3, 5] {
+        while left % p == 0 {
+            let turn = Vec.with_capacity<(f32, f32)>(done * (p - 1))
+            for j in 0..done { for s in 1..p { turn.push(turned((j * s).to_f64() / (done * p).to_f64())) } }
+            steps.push(Step { p, done, turn })
+            done *= p
+            left /= p
+        }
+    }
+    let turn = Vec.with_capacity<(f32, f32)>(half)
+    for k in 0..half { turn.push(turned((8 * k + 1).to_f64() / (16 * n).to_f64())) }
+    Cosines { n, steps, turn, a: Vec.filled<(f32, f32)>(half, (0.0, 0.0)), b: Vec.filled<(f32, f32)>(half, (0.0, 0.0)) }
+}
+
+@inline
+fn by(x: (f32, f32), w: (f32, f32)) -> (f32, f32) { (x.0 * w.0 - x.1 * w.1, x.0 * w.1 + x.1 * w.0) }
+@inline
+fn more(x: (f32, f32), y: (f32, f32)) -> (f32, f32) { (x.0 + y.0, x.1 + y.1) }
+@inline
+fn less(x: (f32, f32), y: (f32, f32)) -> (f32, f32) { (x.0 - y.0, x.1 - y.1) }
+
+fn Step.run(s: Step, x: [(f32, f32)], mut y: [(f32, f32)]) {
+    let n = x.len()
+    let wide = n / s.p
+    let (l, p) = (s.done, s.p)
+    for g in 0..wide / l {
+        for j in 0..l {
+            let i = g * l + j
+            let to = g * l * p + j
+            let t = j * (p - 1)
+            let v0 = x[i]
+            if p == 2 {
+                let v1 = by(x[i + wide], s.turn[t])
+                y[to] = more(v0, v1)
+                y[to + l] = less(v0, v1)
+            } else if p == 4 {
+                let (v1, v2, v3) = (by(x[i + wide], s.turn[t]), by(x[i + 2 * wide], s.turn[t + 1]), by(x[i + 3 * wide], s.turn[t + 2]))
+                let (a, b, c, d) = (more(v0, v2), less(v0, v2), more(v1, v3), less(v1, v3))
+                y[to] = more(a, c)
+                y[to + l] = (b.0 + d.1, b.1 - d.0)
+                y[to + 2 * l] = less(a, c)
+                y[to + 3 * l] = (b.0 - d.1, b.1 + d.0)
+            } else if p == 3 {
+                let (v1, v2) = (by(x[i + wide], s.turn[t]), by(x[i + 2 * wide], s.turn[t + 1]))
+                let (a, d) = (more(v1, v2), less(v1, v2))
+                let b = (v0.0 - 0.5 * a.0, v0.1 - 0.5 * a.1)
+                let (e, f) = (0.8660254 * d.0, 0.8660254 * d.1)
+                y[to] = more(v0, a)
+                y[to + l] = (b.0 + f, b.1 - e)
+                y[to + 2 * l] = (b.0 - f, b.1 + e)
+            } else {
+                let (v1, v2) = (by(x[i + wide], s.turn[t]), by(x[i + 2 * wide], s.turn[t + 1]))
+                let (v3, v4) = (by(x[i + 3 * wide], s.turn[t + 2]), by(x[i + 4 * wide], s.turn[t + 3]))
+                let (a, b, c, d) = (more(v1, v4), more(v2, v3), less(v1, v4), less(v2, v3))
+                let (m, q) = ((v0.0 + 0.30901700 * a.0 - 0.80901699 * b.0, v0.1 + 0.30901700 * a.1 - 0.80901699 * b.1), (v0.0 - 0.80901699 * a.0 + 0.30901700 * b.0, v0.1 - 0.80901699 * a.1 + 0.30901700 * b.1))
+                let (u, w) = ((0.95105652 * c.0 + 0.58778525 * d.0, 0.95105652 * c.1 + 0.58778525 * d.1), (0.58778525 * c.0 - 0.95105652 * d.0, 0.58778525 * c.1 - 0.95105652 * d.1))
+                y[to] = (v0.0 + a.0 + b.0, v0.1 + a.1 + b.1)
+                y[to + l] = (m.0 + u.1, m.1 - u.0)
+                y[to + 2 * l] = (q.0 + w.1, q.1 - w.0)
+                y[to + 3 * l] = (q.0 - w.1, q.1 + w.0)
+                y[to + 4 * l] = (m.0 - u.1, m.1 + u.0)
+            }
+        }
+    }
+}
+
+/// `x`, `n` values, becomes the sum over k of x[k] cos(pi / n (i + 1/2)(k + 1/2)) for each i.
+pub fn Cosines.fold(mut c: Cosines, mut x: [f32]) {
+    let n = c.n
+    for i in 0..n / 2 { c.a[i] = by((x[2 * i], x[n - 1 - 2 * i]), c.turn[i]) }
+    for s in c.steps {
+        s.run(c.a, mut c.b)
+        std.mem.swap(mut c.a, mut c.b)
+    }
+    for i in 0..n / 2 {
+        let v = by(c.a[i], c.turn[i])
+        x[2 * i] = v.0
+        x[n - 1 - 2 * i] = -v.1
+    }
+}
+
+/// The `2 n` values of the inverse MDCT of `x`, which is changed.
+pub fn Cosines.open(mut c: Cosines, mut x: [f32], mut out: [f32]) {
+    c.fold(mut x)
+    let n = c.n
+    let h = n / 2
+    for i in 0..h {
+        out[i] = x[h + i]
+        out[h + i] = -x[n - 1 - i]
+        out[n + i] = -x[h - 1 - i]
+        out[n + h + i] = -x[i]
+    }
+}
+
+test "the sound of each pitch, as its definition has it" {
+    for n in [6u64, 18, 64, 120, 256, 480, 960] {
+        let x: Vec<f32> = []
+        for i in 0..n { x.push(((i * 7919) % 101).to_f32() / 50.0 - 1.0) }
+        let out = Vec.filled<f32>(2 * n, 0.0)
+        let was = x.clone()
+        let c = Cosines.new(n)
+        c.open(mut x, mut out)
+        for i in [0u64, 1, n / 2, n - 1, n, n + n / 2 + 1, 2 * n - 1] {
+            let sum: f64 = 0.0
+            for k in 0..n { sum += was[k].to_f64() * (std.f64.PI / n.to_f64() * (i.to_f64() + 0.5 + n.to_f64() / 2.0) * (k.to_f64() + 0.5)).cos() }
+            assert (sum - out[i].to_f64()).abs() < 0.000002 * n.to_f64()
+        }
+    }
+}

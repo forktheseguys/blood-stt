@@ -1,0 +1,850 @@
+//! CELT, the half of Opus made for music and for short delays, as one voice at 16 kHz. Written after libopus (Xiph.Org and others, BSD).
+namespace ears.celt
+
+const BANDS: u64 = 21
+const KEPT: u64 = 2048
+const LAP: u64 = 120
+/// Where the voices, what is folded from, and a place to work are in `Celt.x`.
+const FROM: u64 = 1920
+const FROM2: u64 = 2720
+const WORK: u64 = 3520
+const NONE: u64 = 1 << 40
+
+pub struct Celt {
+    /// The sound already out, then the half of the next one that waits.
+    sound: Vec<f32>
+    loud: Vec<f32>, last: Vec<f32>, last2: Vec<f32>
+    seed: u64
+    period: u64, period_old: u64, gain: f32, gain_old: f32, taps: u64, taps_old: u64
+    low: f32
+    lost: u64
+    cosines: Vec<ears.cosines.Cosines>
+    pub rise: Vec<f32>
+    /// How many ways there are to share pulses between places.
+    ways: Vec<u64>
+    x: Vec<f32>, t: Vec<f32>, y: Vec<i64>, freq: Vec<f32>
+    // what goes with the band that is being read
+    band: u64, left: i64, spread: u64, turn: i64, from: u64
+}
+
+fn edge(i: u64) -> u64 { ears.opus_tables.EDGES[i].to_u64() }
+/// The ways to share `k` pulses between `n` places, the first one having none.
+@inline
+fn way(c: Celt, n: u64, k: u64) -> u64 { c.ways[n * 180 + k] }
+
+pub fn Celt.new() -> Celt {
+    let ways = Vec.filled<u64>(180 * 180, 0)
+    ways[0] = 1
+    for n in 1u64..180 { for k in 1u64..180 { ways[n * 180 + k] = std.num.min(ways[(n - 1) * 180 + k] + ways[n * 180 + k - 1] + ways[(n - 1) * 180 + k - 1], 1 << 40) } }
+    let rise: Vec<f32> = []
+    for i in 0u64..LAP {
+        let s = (0.5 * std.f64.PI * (i.to_f64() + 0.5) / LAP.to_f64()).sin()
+        rise.push((0.5 * std.f64.PI * s * s).sin().to_f32())
+    }
+    let c = Celt {
+        sound: [], loud: [], last: [], last2: [], seed: 0, period: 0, period_old: 0, gain: 0.0, gain_old: 0.0, taps: 0, taps_old: 0, low: 0.0, lost: 0
+        cosines: [ears.cosines.Cosines.new(120), ears.cosines.Cosines.new(240), ears.cosines.Cosines.new(480), ears.cosines.Cosines.new(960)]
+        rise, ways, x: Vec.filled<f32>(3720, 0.0), t: Vec.filled<f32>(1000, 0.0), y: Vec.filled<i64>(200, 0), freq: Vec.filled<f32>(960, 0.0)
+        band: 0, left: 0, spread: 0, turn: 0, from: 0
+    }
+    c.reset()
+    c
+}
+/// Forgets all that was heard.
+pub fn Celt.reset(mut c: Celt) {
+    c.sound = Vec.filled<f32>(KEPT + LAP, 0.0)
+    c.loud = Vec.filled<f32>(2 * BANDS, 0.0)
+    c.last = Vec.filled<f32>(2 * BANDS, -28.0)
+    c.last2 = Vec.filled<f32>(2 * BANDS, -28.0)
+    c.seed = 0; c.period = 0; c.period_old = 0; c.gain = 0.0; c.gain_old = 0.0; c.taps = 0; c.taps_old = 0; c.low = 0.0; c.lost = 0
+}
+
+// ---- how the pulses fall
+
+/// `k` pulses between `n` places, from the number of the way they are shared. Returns the sum of their squares.
+fn Celt.places(mut c: Celt, from: u64, many: u64, which: u64) -> f32 {
+    let (n, k, i, at, sum) = (from, many, which, 0u64, 0i64)
+    while n > 2 {
+        let v: i64 = 0
+        if k >= n {
+            let p = way(c, n, k + 1)
+            let less = i >= p
+            if less { i -= p }
+            let was = k
+            if way(c, n, n) > i {
+                k = n
+                while true { k -= 1; p = way(c, k, n); if p <= i || k == 0 { break } }
+            } else {
+                p = way(c, n, k)
+                while p > i { k -= 1; p = way(c, n, k) }
+            }
+            i -= std.num.min(p, i)
+            v = (was - k).to_i64()
+            if less { v = -v }
+        } else {
+            let (p, q) = (way(c, k, n), way(c, k + 1, n))
+            if p <= i && i < q { i -= p } else {
+                let less = i >= q
+                if less { i -= q }
+                let was = k
+                while k > 0 { k -= 1; p = way(c, k, n); if p <= i { break } }
+                i -= std.num.min(p, i)
+                v = (was - k).to_i64()
+                if less { v = -v }
+            }
+        }
+        c.y[at] = v
+        sum += v * v
+        at += 1; n -= 1
+    }
+    let p = 2 * k + 1
+    let less = i >= p
+    if less { i -= p }
+    let was = k
+    k = std.num.min((i + 1) / 2, was)
+    if k > 0 { i -= std.num.min(2 * k - 1, i) }
+    let v = (was - k).to_i64()
+    c.y[at] = if less { -v } else { v }
+    let w = k.to_i64()
+    c.y[at + 1] = if i > 0 { -w } else { w }
+    (sum + v * v + w * w).to_f32()
+}
+fn turned(mut x: [f32], n: u64, step: u64, c: f32, s: f32) {
+    if n <= step { return }
+    for i in 0..n - step {
+        let (a, b) = (x[i], x[i + step])
+        x[i + step] = c * b + s * a
+        x[i] = c * a - s * b
+    }
+    let i = if n > 2 * step { n - 2 * step } else { 0 }
+    while i > 0 {
+        i -= 1
+        let (a, b) = (x[i], x[i + step])
+        x[i + step] = c * b + s * a
+        x[i] = c * a - s * b
+    }
+}
+/// Reads `k` pulses on `n` places. Returns which of the `parts` have some.
+fn Celt.pulses(mut c: Celt, mut r: ears.ranges.Range, at: u64, n: u64, k: u64, parts: u64, gain: f32) -> u64 {
+    let w = way(c, n, k) + way(c, n, k + 1)
+    let which = r.even(std.num.min(w, 0xffff_ffff))
+    let sum = c.places(n, k, which)
+    let g = gain / sum.sqrt()
+    for i in 0..n { c.x[at + i] = c.y[i].to_f32() * g }
+    if 2 * k < n && c.spread != 0 {
+        let f = n.to_f64() / (n + [15u64, 10, 5][c.spread - 1] * k).to_f64()
+        let a = 0.25 * std.f64.PI * f * f
+        let (co, si) = (a.cos().to_f32(), a.sin().to_f32())
+        let step: u64 = 0
+        if n >= 8 * parts {
+            step = 1
+            while (step * step + step) * parts + (parts >> 2) < n { step += 1 }
+        }
+        let m = n / parts
+        for i in 0..parts {
+            let from = at + i * m
+            if step > 0 { turned(mut c.x[from..from + m], m, step, si, co) }
+            turned(mut c.x[from..from + m], m, 1, co, si)
+        }
+    }
+    if parts <= 1 { return 1 }
+    let (mask, m) = (0u64, n / parts)
+    for i in 0..parts { for j in 0..m { if c.y[i * m + j] != 0 { mask |= 1 << i } } }
+    mask
+}
+fn clear(mut x: [f32]) { for i in 0..x.len() { x[i] = 0.0 } }
+fn even(mut x: [f32], gain: f32) {
+    let e: f32 = 0.000000000000001
+    for v in x { e += v * v }
+    let g = gain / e.sqrt()
+    for i in 0..x.len() { x[i] *= g }
+}
+
+// ---- a band
+
+@inline
+fn Celt.noise(mut c: Celt) -> u64 { c.seed = (c.seed * 1664525 + 1013904223) & 0xffff_ffff; c.seed }
+@inline
+fn part16(a: i64, b: i64) -> i64 { (16384 + a * b) >> 15 }
+fn cos16(x: i64) -> i64 {
+    let v = (4096 + x * x) >> 13
+    1 + (32767 - v) + part16(v, -7651 + part16(v, 8277 + part16(-626, v)))
+}
+fn log2tan(si: i64, co: i64) -> i64 {
+    let (a, b) = (64 - si.to_u64().leading_zeros().to_i64(), 64 - co.to_u64().leading_zeros().to_i64())
+    let (s, c) = (si << (15 - a), co << (15 - b))
+    (a - b) * 2048 + part16(s, part16(s, -2597) + 7932) - part16(c, part16(c, -2597) + 7932)
+}
+fn root(v: u64) -> u64 {
+    let r = v.to_f64().sqrt().to_u64()
+    while r * r > v { r -= 1 }
+    while (r + 1) * (r + 1) <= v { r += 1 }
+    r
+}
+/// How the loudness is shared between two halves, or two voices.
+struct Shared { mid: i64, side: i64, delta: i64, angle: i64, cost: i64, bits: i64, fill: u64 }
+
+fn Celt.shared(mut c: Celt, mut r: ears.ranges.Range, n: u64, bits: i64, parts: u64, parts0: u64, lm: i64, two: bool, fill0: u64) -> Shared {
+    let fill = fill0
+    let b = bits
+    let cap = ears.opus_tables.WIDTHS[c.band].to_i64() + lm * 8
+    let offset = (cap >> 1) - (if two && n == 2 { 16 } else { 4 })
+    let m = 2 * n.to_i64() - 1 - (if two && n == 2 { 1 } else { 0 })
+    let qb = std.num.min(std.num.min(b - cap - 32, (b + m * offset) / m), 64)
+    let q: i64 = 1
+    if qb >= 4 { q = ((([16384i64, 17866, 19483, 21247, 23170, 25267, 27554, 30048][(qb & 7).to_u64()] >> (14 - (qb >> 3))) + 1) >> 1) << 1 }
+    if two && c.band >= c.from { q = 1 }
+    let tell = r.fine()
+    let angle: i64 = 0
+    if q != 1 {
+        if two && n > 2 {
+            let half = (q / 2).to_u64()
+            let t = 3 * (half + 1) + half
+            let f = r.fall(t)
+            let x = if f < (half + 1) * 3 { f / 3 } else { half + 1 + (f - (half + 1) * 3) }
+            if x <= half { r.took(3 * x, 3 * (x + 1), t) } else { r.took(x - 1 - half + (half + 1) * 3, x - half + (half + 1) * 3, t) }
+            angle = x.to_i64()
+        } else if parts0 > 1 || two { angle = r.even(q.to_u64() + 1).to_i64() } else {
+            let h = (q >> 1).to_u64()
+            let t = (h + 1) * (h + 1)
+            let f = r.fall(t)
+            let u = q.to_u64()
+            let a: u64 = 0
+            if f < h * (h + 1) / 2 {
+                a = (root(8 * f + 1) - 1) / 2
+                r.took(a * (a + 1) / 2, a * (a + 1) / 2 + a + 1, t)
+            } else {
+                a = (2 * (u + 1) - root(8 * (t - f - 1) + 1)) / 2
+                let from = t - (u + 1 - a) * (u + 2 - a) / 2
+                r.took(from, from + u + 1 - a, t)
+            }
+            angle = a.to_i64()
+        }
+        angle = angle * 16384 / q
+    } else if two && b > 16 && c.left > 16 {
+        // says that one voice is the other upside down: as they become one, both would be lost
+        let _ = r.rare(2)
+    }
+    let cost = r.fine() - tell
+    let all: u64 = (1 << parts) - 1
+    let (mid, side, delta) = (32767i64, 0i64, -16384i64)
+    if angle == 0 { fill &= all } else if angle == 16384 { mid = 0; side = 32767; delta = 16384; fill &= all << parts } else {
+        mid = cos16(angle); side = cos16(16384 - angle)
+        delta = part16((n.to_i64() - 1) << 7, log2tan(side, mid))
+    }
+    Shared { mid, side, delta, angle, cost, bits: b - cost, fill }
+}
+
+@inline
+fn costs(band: u64, lm: i64) -> u64 { std.num.max(ears.opus_tables.COSTS_AT[(lm + 1).to_u64() * BANDS + band].to_i64(), 0).to_u64() }
+@inline
+fn cost(at: u64, q: u64) -> i64 { if q == 0 { 0 } else { ears.opus_tables.COSTS[at + q].to_i64() + 1 } }
+
+/// A run of `n0` values of one voice. Cut in two as long as there are bits for more.
+fn Celt.run(mut c: Celt, mut r: ears.ranges.Range, at: u64, n0: u64, bits: i64, parts0: u64, low: u64, lm0: i64, gain: f32, fill0: u64) -> u64 {
+    let costs_at = costs(c.band, lm0)
+    let many = ears.opus_tables.COSTS[costs_at].to_u64()
+    if lm0 != -1 && bits > ears.opus_tables.COSTS[costs_at + many].to_i64() + 12 && n0 > 2 {
+        let (n, lm) = (n0 / 2, lm0 - 1)
+        let fill = if parts0 == 1 { (fill0 & 1) | (fill0 << 1) } else { fill0 }
+        let parts = (parts0 + 1) >> 1
+        let s = c.shared(mut r, n, bits, parts, parts0, lm, false, fill)
+        let (b, delta) = (s.bits, s.delta)
+        if parts0 > 1 && (s.angle & 0x3fff) != 0 {
+            if s.angle > 8192 { delta -= delta >> (4 - lm) } else { delta = std.num.min(0, delta + ((n.to_i64() << 3) >> (5 - lm))) }
+        }
+        let mid_bits = std.num.max(0, std.num.min(b, (b - delta) / 2))
+        let side_bits = b - mid_bits
+        c.left -= s.cost
+        let low2 = if low == NONE { NONE } else { low + n }
+        let (g1, g2) = (gain * s.mid.to_f32() / 32768.0, gain * s.side.to_f32() / 32768.0)
+        let was = c.left
+        if mid_bits >= side_bits {
+            let m = c.run(mut r, at, n, mid_bits, parts, low, lm, g1, s.fill)
+            let more = mid_bits - (was - c.left)
+            if more > 24 && s.angle != 0 { side_bits += more - 24 }
+            return m | (c.run(mut r, at + n, n, side_bits, parts, low2, lm, g2, s.fill >> parts) << (parts0 >> 1))
+        }
+        let m = c.run(mut r, at + n, n, side_bits, parts, low2, lm, g2, s.fill >> parts) << (parts0 >> 1)
+        let more = side_bits - (was - c.left)
+        if more > 24 && s.angle != 16384 { mid_bits += more - 24 }
+        return m | c.run(mut r, at, n, mid_bits, parts, low, lm, g1, s.fill)
+    }
+    let (a, z, b) = (0u64, many, bits - 1)
+    for _ in 0..6 {
+        let m = (a + z + 1) / 2
+        if ears.opus_tables.COSTS[costs_at + m].to_i64() >= b { z = m } else { a = m }
+    }
+    let q = if b - (if a == 0 { -1 } else { ears.opus_tables.COSTS[costs_at + a].to_i64() }) <= ears.opus_tables.COSTS[costs_at + z].to_i64() - b { a } else { z }
+    c.left -= cost(costs_at, q)
+    while c.left < 0 && q > 0 {
+        c.left += cost(costs_at, q)
+        q -= 1
+        c.left -= cost(costs_at, q)
+    }
+    if q != 0 { return c.pulses(mut r, at, n0, if q < 8 { q } else { (8 + (q & 7)) << ((q >> 3) - 1) }, parts0, gain) }
+    // no pulse: something is put there all the same
+    let all: u64 = (1 << parts0) - 1
+    let fill = fill0 & all
+    if fill == 0 { clear(mut c.x[at..at + n0]); return 0 }
+    if low == NONE {
+        for j in 0..n0 { let v = c.noise(); c.x[at + j] = (if v >> 31 == 1 { v.to_f32() - 4294967296.0 } else { v.to_f32() }) / 1048576.0 }
+        fill = all
+    } else { for j in 0..n0 { c.x[at + j] = c.x[low + j] + (if c.noise() & 0x8000 != 0 { 0.00390625f32 } else { -0.00390625f32 }) } }
+    even(mut c.x[at..at + n0], gain)
+    fill
+}
+
+fn haar(mut x: [f32], n: u64, step: u64) {
+    for i in 0..step {
+        for j in 0..n / 2 {
+            let (a, b) = (0.70710678f32 * x[step * 2 * j + i], 0.70710678f32 * x[step * (2 * j + 1) + i])
+            x[step * 2 * j + i] = a + b
+            x[step * (2 * j + 1) + i] = a - b
+        }
+    }
+}
+const ORDER: [u8; 30] = [1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5]
+/// From the order of pitches to that of time, or `back`.
+fn Celt.order(mut c: Celt, at: u64, n: u64, step: u64, long: bool, back: bool) {
+    for i in 0..step {
+        let k = (if long { ORDER[step - 2 + i].to_u64() } else { i }) * n
+        for j in 0..n { if back { c.t[j * step + i] = c.x[at + k + j] } else { c.t[k + j] = c.x[at + j * step + i] } }
+    }
+    for i in 0..n * step { c.x[at + i] = c.t[i] }
+}
+fn Celt.single(mut c: Celt, mut r: ears.ranges.Range, at: u64, out: u64) {
+    let less = false
+    if c.left >= 8 { less = r.plain(1) == 1; c.left -= 8 }
+    c.x[at] = if less { -1.0 } else { 1.0 }
+    if out != NONE { c.x[out] = c.x[at] }
+}
+/// A band of one voice.
+fn Celt.one(mut c: Celt, mut r: ears.ranges.Range, at: u64, n: u64, bits: i64, parts0: u64, low0: u64, lm: i64, out: u64, gain: f32, fill0: u64) -> u64 {
+    if n == 1 { c.single(mut r, at, out); return 1 }
+    let long = parts0 == 1
+    let (parts, low, fill, turn, size) = (parts0, low0, fill0, c.turn, n / parts0)
+    let joined = std.num.max(turn, 0).to_u64()
+    if low != NONE && (joined > 0 || (size & 1 == 0 && turn < 0) || parts > 1) {
+        for i in 0..n { c.x[WORK + i] = c.x[low + i] }
+        low = WORK
+    }
+    let mixed = [0u64, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+    for k in 0..joined {
+        if low != NONE { haar(mut c.x[low..low + n], n >> k, 1 << k) }
+        fill = mixed[fill & 15] | (mixed[(fill >> 4) & 15] << 2)
+    }
+    parts = parts >> joined
+    size = size << joined
+    let cut: u64 = 0
+    while size & 1 == 0 && turn < 0 {
+        if low != NONE { haar(mut c.x[low..low + n], size, parts) }
+        fill |= fill << parts
+        parts = parts << 1; size = size >> 1
+        cut += 1; turn += 1
+    }
+    if parts > 1 && low != NONE { c.order(low, size >> joined, parts << joined, long, false) }
+    let m = c.run(mut r, at, n, bits, parts, low, lm, gain, fill)
+    if parts > 1 { c.order(at, size >> joined, parts << joined, long, true) }
+    for _ in 0..cut {
+        parts = parts >> 1; size = size << 1
+        m |= m >> parts
+        haar(mut c.x[at..at + n], size, parts)
+    }
+    for k in 0..joined {
+        let w: u64 = 0
+        for i in 0u64..4 { if (m >> i) & 1 == 1 { w |= 3 << (2 * i) } }
+        m = w
+        haar(mut c.x[at..at + n], n >> k, 1 << k)
+    }
+    parts = parts << joined
+    if out != NONE {
+        let g = n.to_f32().sqrt()
+        for i in 0..n { c.x[out + i] = g * c.x[at + i] }
+    }
+    m & ((1 << parts) - 1)
+}
+/// A band of two voices: what they share, and what is between them.
+fn Celt.both(mut c: Celt, mut r: ears.ranges.Range, x: u64, y: u64, n: u64, bits: i64, parts: u64, low: u64, lm: i64, out: u64, fill0: u64) -> u64 {
+    if n == 1 {
+        c.single(mut r, x, NONE)
+        c.single(mut r, y, NONE)
+        if out != NONE { c.x[out] = c.x[x] }
+        return 1
+    }
+    let s = c.shared(mut r, n, bits, parts, parts, lm, true, fill0)
+    let (b, mid, side) = (s.bits, s.mid.to_f32() / 32768.0, s.side.to_f32() / 32768.0)
+    let m: u64 = 0
+    if n == 2 {
+        let side_bits: i64 = if s.angle != 0 && s.angle != 16384 { 8 } else { 0 }
+        c.left -= s.cost + side_bits
+        let (x2, y2) = if s.angle > 8192 { (y, x) } else { (x, y) }
+        let sign: f32 = if side_bits > 0 && r.plain(1) == 1 { -1.0 } else { 1.0 }
+        m = c.one(mut r, x2, n, b - side_bits, parts, low, lm, out, 1.0, fill0)
+        c.x[y2] = -sign * c.x[x2 + 1]
+        c.x[y2 + 1] = sign * c.x[x2]
+        for i in 0u64..2 {
+            let (l, d) = (mid * c.x[x + i], side * c.x[y + i])
+            c.x[x + i] = l - d
+            c.x[y + i] = l + d
+        }
+    } else {
+        let mid_bits = std.num.max(0, std.num.min(b, (b - s.delta) / 2))
+        let side_bits = b - mid_bits
+        c.left -= s.cost
+        let was = c.left
+        if mid_bits >= side_bits {
+            m = c.one(mut r, x, n, mid_bits, parts, low, lm, out, 1.0, s.fill)
+            let more = mid_bits - (was - c.left)
+            if more > 24 && s.angle != 0 { side_bits += more - 24 }
+            m |= c.one(mut r, y, n, side_bits, parts, NONE, lm, NONE, side, s.fill >> parts)
+        } else {
+            m = c.one(mut r, y, n, side_bits, parts, NONE, lm, NONE, side, s.fill >> parts)
+            let more = side_bits - (was - c.left)
+            if more > 24 && s.angle != 16384 { mid_bits += more - 24 }
+            m |= c.one(mut r, x, n, mid_bits, parts, low, lm, out, 1.0, s.fill)
+        }
+        let (xy, yy) = (0.0f32, 0.0f32)
+        for i in 0..n { xy += c.x[x + i] * c.x[y + i]; yy += c.x[y + i] * c.x[y + i] }
+        xy *= mid
+        let (l, h) = (mid * mid + yy - 2.0 * xy, mid * mid + yy + 2.0 * xy)
+        if l < 0.0006 || h < 0.0006 { for i in 0..n { c.x[y + i] = c.x[x + i] } } else {
+            let (gl, gh) = (1.0 / l.sqrt(), 1.0 / h.sqrt())
+            for i in 0..n {
+                let (a, d) = (mid * c.x[x + i], c.x[y + i])
+                c.x[x + i] = gl * (a - d)
+                c.x[y + i] = gh * (a + d)
+            }
+        }
+    }
+    m
+}
+
+// ---- who gets how many bits
+
+struct Plan { coded: u64, from: u64, two: bool, balance: i64, pulses: Vec<i64>, fine: Vec<i64>, first: Vec<bool> }
+const FRACTION: [u8; 24] = [0, 8, 13, 16, 19, 21, 23, 24, 26, 27, 28, 29, 30, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37, 37]
+
+fn wanted(q: u64, j: u64, n: i64, lm: i64, lean: i64) -> i64 {
+    let v = ((n * ears.opus_tables.SHARES[q * BANDS + j].to_i64()) << lm) >> 2
+    if v > 0 { std.num.max(0, v + lean) } else { v }
+}
+fn plan(mut r: ears.ranges.Range, end: u64, boosts: [i64], most: [i64], trim: i64, bits: i64, chans: i64, lm: i64) -> Plan {
+    let total = std.num.max(bits, 0)
+    let stop: i64 = if total >= 8 { 8 } else { 0 }
+    total -= stop
+    let (share, dual) = (0i64, 0i64)
+    if chans == 2 {
+        share = FRACTION[end].to_i64()
+        if share > total { share = 0 } else {
+            total -= share
+            dual = if total >= 8 { 8 } else { 0 }
+            total -= dual
+        }
+    }
+    let (least, lean, width): (Vec<i64>, Vec<i64>, Vec<i64>) = ([], [], [])
+    for j in 0..end {
+        let w = (edge(j + 1) - edge(j)).to_i64()
+        width.push(w)
+        least.push(std.num.max(chans << 3, ((3 * w) << (lm + 3)) >> 4))
+        lean.push(((chans * w * (trim - 5 - lm) * (end - j - 1).to_i64() * (1i64 << (lm + 3))) >> 6) - (if w << lm == 1 { chans << 3 } else { 0 }))
+    }
+    let (low, high) = (1i64, 10i64)
+    while low <= high {
+        let m = (low + high) >> 1
+        let (done, sum, j) = (false, 0i64, end)
+        while j > 0 {
+            j -= 1
+            let v = wanted(m.to_u64(), j, chans * width[j], lm, lean[j]) + boosts[j]
+            if v >= least[j] || done { done = true; sum += std.num.min(v, most[j]) } else if v >= (chans << 3) { sum += chans << 3 }
+        }
+        if sum > total { high = m - 1 } else { low = m + 1 }
+    }
+    let (b1, b2): (Vec<i64>, Vec<i64>) = ([], [])
+    let (q, kept) = ((low - 1).to_u64(), 0u64)
+    for j in 0..end {
+        let v = wanted(q, j, chans * width[j], lm, lean[j])
+        let w = if low >= 11 { let c = most[j]; if c > 0 { std.num.max(0, c + lean[j]) } else { c } } else { wanted(q + 1, j, chans * width[j], lm, lean[j]) }
+        if q > 0 { v += boosts[j] }
+        w += boosts[j]
+        if boosts[j] > 0 { kept = j }
+        b1.push(v)
+        b2.push(std.num.max(0, w - v))
+    }
+    let floor = chans << 3
+    let (a, z) = (0i64, 64i64)
+    for _ in 0..6 {
+        let m = (a + z) >> 1
+        let (done, sum, j) = (false, 0i64, end)
+        while j > 0 {
+            j -= 1
+            let v = b1[j] + ((m * b2[j]) >> 6)
+            if v >= least[j] || done { done = true; sum += std.num.min(v, most[j]) } else if v >= floor { sum += floor }
+        }
+        if sum > total { z = m } else { a = m }
+    }
+    let p = Plan { coded: end, from: 0, two: false, balance: 0, pulses: Vec.filled<i64>(BANDS, 0), fine: Vec.filled<i64>(BANDS, 0), first: Vec.filled<bool>(BANDS, false) }
+    let (sum, done, j) = (0i64, false, end)
+    while j > 0 {
+        j -= 1
+        let v = b1[j] + ((a * b2[j]) >> 6)
+        if v < least[j] && !done { v = if v >= floor { floor } else { 0 } } else { done = true }
+        v = std.num.min(v, most[j])
+        p.pulses[j] = v
+        sum += v
+    }
+    // the last bands may be left out
+    while true {
+        let j = p.coded - 1
+        if j <= kept { total += stop; break }
+        let left = total - sum
+        let wide = edge(p.coded).to_i64()
+        let each = std.num.max(left, 0) / wide
+        left -= wide * each
+        let b = p.pulses[j] + each * width[j] + std.num.max(left - edge(j).to_i64(), 0)
+        if b >= std.num.max(least[j], floor + 8) {
+            if r.rare(1) { break }
+            sum += 8
+            b -= 8
+        }
+        sum -= p.pulses[j] + share
+        if share > 0 { share = FRACTION[j].to_i64() }
+        sum += share
+        if b >= floor { sum += floor; p.pulses[j] = floor } else { p.pulses[j] = 0 }
+        p.coded -= 1
+    }
+    if share > 0 { p.from = r.even(p.coded + 1) }
+    if p.from == 0 { total += dual; dual = 0 }
+    if dual > 0 { p.two = r.rare(1) }
+    let left = std.num.max(total - sum, 0)
+    let wide = edge(p.coded).to_i64()
+    let each = left / wide
+    left -= wide * each
+    for j in 0..p.coded {
+        let more = std.num.min(left, width[j])
+        p.pulses[j] += each * width[j] + more
+        left -= more
+    }
+    let balance: i64 = 0
+    for j in 0..p.coded {
+        let n = width[j] << lm
+        let bit = p.pulses[j] + balance
+        let extra: i64 = 0
+        if n > 1 {
+            extra = std.num.max(bit - most[j], 0)
+            let v = bit - extra
+            let den = chans * n + (if chans == 2 && n > 2 && !p.two && j < p.from { 1 } else { 0 })
+            let nlog = den * (ears.opus_tables.WIDTHS[j].to_i64() + (lm << 3))
+            let offset = (nlog >> 1) - den * 21
+            if n == 2 { offset += den * 2 }
+            if v + offset < den * 16 { offset += nlog >> 2 } else if v + offset < den * 24 { offset += nlog >> 3 }
+            let e = std.num.max(0, v + offset + (den << 2)) / den / 8
+            if chans * e > (v >> 3) { e = v >> (chans + 2) }
+            e = std.num.min(e, 8)
+            p.fine[j] = e
+            p.first[j] = e * den * 8 >= v + offset
+            p.pulses[j] = v - chans * e * 8
+        } else {
+            extra = std.num.max(0, bit - (chans << 3))
+            p.pulses[j] = bit - extra
+            p.first[j] = true
+        }
+        if extra > 0 {
+            let e = std.num.min(extra >> (chans + 2), 8 - p.fine[j])
+            p.fine[j] += e
+            let used = e * chans * 8
+            p.first[j] = used >= extra - balance
+            extra -= used
+        }
+        balance = extra
+    }
+    p.balance = balance
+    for j in p.coded..end {
+        p.fine[j] = p.pulses[j] >> (chans + 2)
+        p.pulses[j] = 0
+        p.first[j] = p.fine[j] < 1
+    }
+    p
+}
+
+// ---- how loud the bands are
+
+const MEANS: [f32; 25] = [6.4375, 6.25, 5.75, 5.3125, 5.0625, 4.8125, 4.5, 4.375, 4.875, 4.6875, 4.5625, 4.4375, 4.875, 4.625, 4.3125, 4.5, 4.375, 4.625, 4.75, 4.4375, 3.75, 3.75, 3.75, 3.75, 3.75]
+
+fn change(mut r: ears.ranges.Range, likely: u64, decay: u64) -> i64 {
+    let v = r.fall(32768)
+    let (n, from, s) = (0i64, 0u64, likely)
+    if v >= s {
+        n = 1
+        from = s
+        s = (((32768 - 32 - s) * (16384 - decay)) >> 15) + 1
+        while s > 1 && v >= from + 2 * s {
+            s *= 2
+            from += s
+            s = (((s - 2) * decay) >> 15) + 1
+            n += 1
+        }
+        if s <= 1 {
+            let d = (v - from) >> 1
+            n += d.to_i64()
+            from += 2 * d
+        }
+        if v < from + s { n = -n } else { from += s }
+    }
+    r.took(from, std.num.min(from + s, 32768), 32768)
+    n
+}
+
+// ---- a part of the sound
+
+fn comb(mut x: [f32], at: u64, n: u64, t0: u64, t1: u64, g0: f32, g1: f32, k0: u64, k1: u64, rise: [f32]) {
+    if g0 == 0.0 && g1 == 0.0 { return }
+    let gains: [[f32; 3]; 3] = [[0.306640625, 0.2170410156, 0.1296386719], [0.4638671875, 0.2680664062, 0.0], [0.7998046875, 0.1000976562, 0.0]]
+    let (a, b) = (std.num.max(t0, 15), std.num.max(t1, 15))
+    let (p, q) = (gains[k0], gains[k1])
+    let lap = if g0 == g1 && a == b && k0 == k1 { 0 } else { std.num.min(LAP, n) }
+    for i in 0..lap {
+        let j = at + i
+        let f = rise[i] * rise[i]
+        let (u, v) = ((1.0 - f) * g0, f * g1)
+        x[j] = x[j] + u * (p[0] * x[j - a] + p[1] * (x[j - a + 1] + x[j - a - 1]) + p[2] * (x[j - a + 2] + x[j - a - 2])) + v * (q[0] * x[j - b] + q[1] * (x[j - b + 1] + x[j - b - 1]) + q[2] * (x[j - b + 2] + x[j - b - 2]))
+    }
+    if g1 == 0.0 { return }
+    let (c0, c1, c2) = (g1 * q[0], g1 * q[1], g1 * q[2])
+    for j in at + lap..at + n { x[j] = x[j] + c0 * x[j - b] + c1 * (x[j - b + 1] + x[j - b - 1]) + c2 * (x[j - b + 2] + x[j - b - 2]) }
+}
+
+/// From `freq` to the sound, in `parts`, then out at 16 kHz.
+fn Celt.heard(mut c: Celt, n: u64, parts: u64, period: u64, gain: f32, taps: u64, mut out: Vec<f32>) {
+    for i in 0..KEPT + LAP - n { c.sound[i] = c.sound[i + n] }
+    let from = KEPT - n
+    let m = n / parts
+    let which: u64 = if m == 120 { 0 } else if m == 240 { 1 } else if m == 480 { 2 } else { 3 }
+    for b in 0..parts {
+        for k in 0..m { c.t[k] = c.freq[b + k * parts] }
+        c.cosines[which].fold(mut c.t[..m])
+        let at = from + b * m
+        for k in 0..m { c.sound[at + LAP / 2 + k] = -c.t[m - 1 - k] }
+        for i in 0u64..LAP / 2 {
+            let (x1, x2) = (c.sound[at + LAP - 1 - i], c.sound[at + i])
+            let (w1, w2) = (c.rise[i], c.rise[LAP - 1 - i])
+            c.sound[at + i] = x2 * w2 - x1 * w1
+            c.sound[at + LAP - 1 - i] = x2 * w1 + x1 * w2
+        }
+    }
+    comb(mut c.sound[..], from, 120, c.period_old, c.period, c.gain_old, c.gain, c.taps_old, c.taps, c.rise)
+    if n > 120 { comb(mut c.sound[..], from + 120, n - 120, c.period, period, c.gain, gain, c.taps, taps, c.rise) }
+    if n > 120 { c.period_old = period; c.gain_old = gain; c.taps_old = taps } else { c.period_old = c.period; c.gain_old = c.gain; c.taps_old = c.taps }
+    c.period = period; c.gain = gain; c.taps = taps
+    let low = c.low
+    for i in 0..n {
+        let v = c.sound[from + i] + low
+        if !(v.abs() < 1000000000.0) { v = 0.0 }
+        low = 0.85000610 * v
+        if i % 3 == 0 { out.push(v / 32768.0) }
+    }
+    c.low = if low.abs() < 0.000000000000001 { 0.0 } else { low }
+}
+/// A part that did not come: what waited is let out.
+pub fn Celt.miss(mut c: Celt, lm: u64, mut out: Vec<f32>) {
+    clear(mut c.freq[..])
+    c.heard(120 << lm, 1, c.period, 0.0, 0, mut out)
+    c.lost += 1 << lm
+}
+
+/// Reads a part of `120 << lm` values at 48 kHz, up to the band `end`, and puts it in `out` at 16 kHz.
+pub fn Celt.part(mut c: Celt, b: [u8], chans: u64, lm: u64, end: u64, mut out: Vec<f32>) {
+    if b.len() <= 1 { c.miss(lm, mut out); return }
+    let r = ears.ranges.Range.of(b)
+    let (n, m) = (120u64 << lm, 1u64 << lm)
+    if chans == 1 { for i in 0u64..BANDS { c.loud[i] = c.loud[i].max(c.loud[BANDS + i]) } }
+    let total = (b.len() * 8).to_i64()
+    let silent = r.tell() >= total || (r.tell() == 1 && r.rare(15))
+    if silent { r.finish() }
+    let (period, gain, taps) = (0u64, 0.0f32, 0u64)
+    if r.tell() + 16 <= total && r.rare(1) {
+        let o = r.even(6)
+        period = (16 << o) + r.plain(4 + o) - 1
+        let g = r.plain(3)
+        if r.tell() + 2 <= total { taps = r.pick([2u8, 1, 0], 2) }
+        gain = 0.09375 * (g + 1).to_f32()
+    }
+    let short = lm > 0 && r.tell() + 3 <= total && r.rare(3)
+    let alone = r.tell() + 3 <= total && r.rare(3)
+    if !alone && c.lost != 0 {
+        let (safe, missed) = (if lm == 0 { 1.5f32 } else if lm == 1 { 0.5f32 } else { 0.0f32 }, std.num.min(10, c.lost >> lm).to_f32())
+        for i in 0u64..2 * BANDS {
+            if i % BANDS >= end { continue }
+            let (e0, e1, e2) = (c.loud[i], c.last[i], c.last2[i])
+            if e0 < e1.max(e2) {
+                let slope = (e1 - e0).max(0.5 * (e2 - e0)).min(2.0)
+                c.loud[i] = (e0 - ((1.0 + missed) * slope).max(0.0)).max(-20.0)
+            } else { c.loud[i] = e0.min(e1).min(e2) }
+            c.loud[i] -= safe
+        }
+    }
+    // how loud, roughly
+    let (coef, beta) = if alone { (0.0f32, 4915.0f32 / 32768.0) } else { ([29440.0f32, 26112.0, 21248.0, 16384.0][lm] / 32768.0, [30147.0f32, 22282.0, 12124.0, 6554.0][lm] / 32768.0) }
+    let before = [0.0f32, 0.0]
+    let likely = 84 * lm + (if alone { 42 } else { 0 })
+    for i in 0..end {
+        for k in 0..chans {
+            let left = total - r.tell()
+            let q: i64 = -1
+            if left >= 15 {
+                let p = likely + 2 * std.num.min(i, 20)
+                q = change(mut r, ears.opus_tables.LOUD[p].to_u64() << 7, ears.opus_tables.LOUD[p + 1].to_u64() << 6)
+            } else if left >= 2 { q = [0i64, -1, 1][std.num.min(r.pick([2u8, 1, 0], 2), 2)] } else if left >= 1 { q = if r.rare(1) { -1 } else { 0 } }
+            let e = k * BANDS + i
+            c.loud[e] = coef * c.loud[e].max(-9.0) + before[k] + q.to_f32()
+            before[k] += q.to_f32() - beta * q.to_f32()
+        }
+    }
+    // pitch or time
+    let turns: Vec<i64> = []
+    {
+        let (budget, rarity) = (total, if short { 2u64 } else { 4 })
+        let pickable = lm > 0 && r.tell() + rarity.to_i64() + 1 <= budget
+        if pickable { budget -= 1 }
+        let (now, any) = (0u64, 0u64)
+        for _ in 0..end {
+            if r.tell() + rarity.to_i64() <= budget { if r.rare(rarity) { now ^= 1 }; any |= now }
+            turns.push(now.to_i64())
+            rarity = if short { 4 } else { 5 }
+        }
+        let table = [[0i64, -1, 0, -1, 0, -1, 0, -1], [0i64, -1, 0, -2, 1, 0, 1, -1], [0i64, -2, 0, -3, 2, 0, 1, -1], [0i64, -2, 0, -3, 3, 0, 1, -1]][lm]
+        let s: u64 = if short { 4 } else { 0 }
+        let pick: u64 = 0
+        if pickable && table[s + any] != table[s + 2 + any] && r.rare(1) { pick = 2 }
+        for i in 0..end { turns[i] = table[s + pick + turns[i].to_u64()] }
+    }
+    c.spread = 2
+    if r.tell() + 4 <= total { c.spread = r.pick([25u8, 23, 2, 0], 5) }
+    let (most, boosts): (Vec<i64>, Vec<i64>) = ([], [])
+    let ch = chans.to_i64()
+    for i in 0..end { most.push((ears.opus_tables.MOST[BANDS * (2 * lm + chans - 1) + i].to_i64() + 64) * ch * ((edge(i + 1) - edge(i)) << lm).to_i64() / 4) }
+    let (rarity, eighths) = (6u64, total << 3)
+    for i in 0..end {
+        let width = ch * ((edge(i + 1) - edge(i)) << lm).to_i64()
+        let step = std.num.min(width << 3, std.num.max(48, width))
+        let (now, boost) = (rarity, 0i64)
+        while r.fine() + (now << 3).to_i64() < eighths && boost < most[i] {
+            if !r.rare(now) { break }
+            boost += step
+            eighths -= step
+            now = 1
+        }
+        boosts.push(boost)
+        if boost > 0 { rarity = std.num.max(2, rarity - 1) }
+    }
+    let trim: i64 = if r.fine() + 48 <= eighths { r.pick([126u8, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0], 7).to_i64() } else { 5 }
+    let bits = (total << 3) - r.fine() - 1
+    let spare: i64 = if short && lm >= 2 && bits >= (lm + 2).to_i64() * 8 { 8 } else { 0 }
+    bits -= spare
+    let p = plan(mut r, end, boosts, most, trim, bits, ch, lm.to_i64())
+    for i in 0..end {
+        let e = p.fine[i]
+        if e <= 0 || r.tell() + ch * e > total { continue }
+        for k in 0..chans { c.loud[k * BANDS + i] += (r.plain(e.to_u64()).to_f32() + 0.5) / (1u64 << e.to_u64()).to_f32() - 0.5 }
+    }
+    // the shape of each band
+    let masks = Vec.filled<u64>(2 * BANDS, 0)
+    let parts = if short { m } else { 1 }
+    let (two, balance, low_at, fresh, all) = (p.two, p.balance, 0u64, true, (total << 3) - spare)
+    c.from = p.from
+    for i in 0..end {
+        let at = m * edge(i)
+        let size = m * edge(i + 1) - at
+        c.band = i
+        let tell = r.fine()
+        if i > 0 { balance -= tell }
+        c.left = all - tell - 1
+        let bits: i64 = 0
+        if i < p.coded { bits = std.num.max(0, std.num.min(16383, std.num.min(c.left + 1, p.pulses[i] + balance / std.num.min(3, (p.coded - i).to_i64())))) }
+        if at >= size && i > 0 && (fresh || low_at == 0) { low_at = i }
+        c.turn = turns[i]
+        let last = i == end - 1
+        let (low, mx, my) = (NONE, (1u64 << parts) - 1, (1u64 << parts) - 1)
+        if low_at != 0 && (c.spread != 3 || parts > 1 || c.turn < 0) {
+            let base = m * edge(low_at)
+            low = if base > size { base - size } else { 0 }
+            let a = low_at - 1
+            while m * edge(a) > low { a -= 1 }
+            let z = low_at
+            while z < i && m * edge(z) < low + size { z += 1 }
+            mx = 0; my = 0
+            for k in a..std.num.max(z, a + 1) { mx |= masks[k * chans]; my |= masks[k * chans + chans - 1] }
+        }
+        if two && i == p.from {
+            two = false
+            for k in 0..at { c.x[FROM + k] = 0.5 * (c.x[FROM + k] + c.x[FROM2 + k]) }
+        }
+        let (l1, l2) = if low == NONE { (NONE, NONE) } else { (FROM + low, FROM2 + low) }
+        let (o1, o2) = if last { (NONE, NONE) } else { (FROM + at, FROM2 + at) }
+        let l = lm.to_i64()
+        if two {
+            mx = c.one(mut r, at, size, bits / 2, parts, l1, l, o1, 1.0, mx)
+            my = c.one(mut r, n + at, size, bits / 2, parts, l2, l, o2, 1.0, my)
+        } else {
+            mx = if chans == 2 { c.both(mut r, at, n + at, size, bits, parts, l1, l, o1, mx | my) } else { c.one(mut r, at, size, bits, parts, l1, l, o1, 1.0, mx | my) }
+            my = mx
+        }
+        masks[i * chans] = mx & 255
+        masks[i * chans + chans - 1] = my & 255
+        balance += p.pulses[i] + tell
+        fresh = bits > (size << 3).to_i64()
+    }
+    let fill = spare > 0 && r.plain(1) == 1
+    let left = total - r.tell()
+    for first in [true, false] {
+        for i in 0..end {
+            if left < ch { break }
+            if p.fine[i] >= 8 || p.first[i] == first { continue }
+            for k in 0..chans { c.loud[k * BANDS + i] += (r.plain(1).to_f32() - 0.5) / (1u64 << (p.fine[i] + 1).to_u64()).to_f32(); left -= 1 }
+        }
+    }
+    if fill { c.noises(masks, p.pulses, chans, lm, end) }
+    if silent { for i in 0..chans * BANDS { c.loud[i] = -28.0 } }
+    // one voice, up to 8 kHz
+    clear(mut c.freq[..])
+    if !silent {
+        for k in 0..chans {
+            for i in 0..end {
+                let g = (c.loud[k * BANDS + i] + MEANS[i]).min(32.0).exp2() / chans.to_f32()
+                for j in m * edge(i)..std.num.min(m * edge(i + 1), n / 3) { c.freq[j] += g * c.x[k * n + j] }
+            }
+        }
+    }
+    c.heard(n, parts, period, gain, taps, mut out)
+    if chans == 1 { for i in 0u64..BANDS { c.loud[BANDS + i] = c.loud[i] } }
+    for i in 0u64..2 * BANDS {
+        if short { c.last[i] = c.last[i].min(c.loud[i]) } else { c.last2[i] = c.last[i]; c.last[i] = c.loud[i] }
+        if i % BANDS >= end { c.loud[i] = 0.0; c.last[i] = -28.0; c.last2[i] = -28.0 }
+    }
+    c.seed = r.rng
+    c.lost = 0
+}
+/// Puts a little noise where a short part got no pulse.
+fn Celt.noises(mut c: Celt, masks: [u64], pulses: [i64], chans: u64, lm: u64, end: u64) {
+    let n = 120u64 << lm
+    for i in 0..end {
+        let w = edge(i + 1) - edge(i)
+        let depth = ((1 + pulses[i].to_u64()) / w) >> lm
+        let most = 0.5 * (-0.125 * depth.to_f32()).exp2()
+        for k in 0..chans {
+            let e = k * BANDS + i
+            let (a, b) = (c.last[e], c.last2[e])
+            if chans == 1 { a = a.max(c.last[BANDS + i]); b = b.max(c.last2[BANDS + i]) }
+            let v = 2.0 * (-(c.loud[e] - a.min(b)).max(0.0)).exp2()
+            if lm == 3 { v *= 1.41421356 }
+            v = v.min(most) / (w << lm).to_f32().sqrt()
+            let (at, any) = (k * n + (edge(i) << lm), false)
+            for s in 0..1u64 << lm {
+                if (masks[i * chans + k] >> s) & 1 == 1 { continue }
+                any = true
+                for j in 0..w { c.x[at + (j << lm) + s] = if c.noise() & 0x8000 != 0 { v } else { -v } }
+            }
+            if any { even(mut c.x[at..at + (w << lm)], 1.0) }
+        }
+    }
+}

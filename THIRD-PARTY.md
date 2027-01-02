@@ -53,6 +53,54 @@ made public:
 ggml and whisper.cpp are Copyright (c) 2023-2026 The ggml authors, Whisper is Copyright (c) 2022 OpenAI, Vein is
 Copyright (c) 2026 Aiden Kim, transcribe.cpp is Copyright (c) 2026 The transcribe.cpp authors, all under the MIT License, whose text is the one below.
 
+## The formats of sound
+
+`ears/sounds.blood` and the files it names are in Blood too, and link to no library:
+
+- **Opus** (`opus`, `silk`, `celt`, `ranges`, `opus_tables`): rewritten after [libopus](https://gitlab.xiph.org/xiph/opus), with its tables,
+  and RFC 6716. They are a derived work of it, changed (another language, one voice at 16 kHz), under its licence, which is below.
+- **MP3** (`mp3`, `mp3_tables`): after [minimp3](https://github.com/lieff/minimp3), by Lion and contributors, given to the public domain (CC0).
+- **AAC** (`aac`, `aac_tables`): written from what the standard says. The tables are those of
+  [vo-aacenc](https://github.com/mstorsjo/vo-aacenc), Copyright 2003-2010 VisualOn, Apache-2.0.
+- **Vorbis, FLAC, Apple Lossless**: written from what Xiph.Org says of Vorbis, from RFC 9639, and from what Apple published of Apple Lossless (Apache-2.0).
+
+What they give was compared with what ffmpeg and libopus give. Neither is here; `ffmpeg` is only started, as another program, when the person has it.
+
+```
+Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
+                    Jean-Marc Valin, Timothy B. Terriberry,
+                    CSIRO, Gregory Maxwell, Mark Borgerding,
+                    Erik de Castro Lopo, Mozilla, Amazon
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of Internet Society, IETF or IETF Trust, nor the
+names of specific contributors, may be used to endorse or promote
+products derived from this software without specific prior written
+permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## Blood
 
 A built program holds parts of Blood's standard library, some of it taken from others: see the `THIRD-PARTY-NOTICES.md`
