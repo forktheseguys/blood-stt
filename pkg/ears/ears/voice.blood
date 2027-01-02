@@ -133,28 +133,140 @@ pub fn sample(b: [u8], at: u64) -> f32 {
     (if v > 32767 { v - 65536 } else { v }).to_f32() / 32768.0
 }
 
-/// The sound of a WAV file: one channel of 16 bits, 16,000 samples a second.
-pub fn sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { ears.tensors.Wrong } {
-    let b = read(path)?
-    let wrong = "$path: not a WAV file of one channel, 16 bits and 16,000 samples a second"
-    // RIFF....WAVE, then parts: a name, a length, that many bytes
+fn u16_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8)
+}
+
+fn pcm_sample(b: [u8], at: u64, fmt: u64, bits: u64) -> f32 {
+    if fmt == 3 {
+        let v = ears.tensors.f32_at(b, at)
+        return if !(v == v) || v > 1000000.0 || v < -1000000.0 { 0.0 } else { v }
+    }
+    if bits == 16 { return sample(b, at) }
+    if bits == 8 { return (b[at].to_i32() - 128).to_f32() / 128.0 }
+    if bits == 24 {
+        let u = b[at].to_i32() | (b[at + 1].to_i32() << 8) | (b[at + 2].to_i32() << 16)
+        return (if u >= 8388608 { u - 16777216 } else { u }).to_f32() / 8388608.0
+    }
+    let u = ears.tensors.u32_at(b, at)
+    let s = if u >= 2147483648u32 { u.to_i64() - 4294967296i64 } else { u.to_i64() }
+    (s.to_f64() / 2147483648.0).to_f32()
+}
+
+/// Resamples mono audio `x` from `from_rate` Hz to `to_rate` Hz using a Hann-windowed sinc filter.
+pub fn resample(x: [f32], from_rate: u64, to_rate: u64) -> Vec<f32> {
+    if x.len() == 0 || from_rate == 0 || to_rate == 0 || from_rate == to_rate { return x.to_vec() }
+    let out_len = (x.len() * to_rate + from_rate / 2) / from_rate
+    let out = Vec.with_capacity<f32>(out_len)
+    if out_len == 0 { return out }
+    let cutoff = if to_rate < from_rate { to_rate.to_f64() / from_rate.to_f64() } else { 1.0 }
+    let radius = std.f64.min(8.0 / cutoff, 32.0)
+    let steps: u64 = 1024
+    let table = Vec.with_capacity<f64>(steps + 1)
+    table.push(1.0)
+    for k in 1..steps {
+        let t = k.to_f64() / steps.to_f64()
+        let arg = std.f64.PI * cutoff * t * radius
+        let win = 0.5 * (1.0 + (std.f64.PI * t).cos())
+        table.push((arg.sin() / arg) * win)
+    }
+    table.push(0.0)
+    let inv_radius = steps.to_f64() / radius
+    let ratio = from_rate.to_f64() / to_rate.to_f64()
+    for i in 0..out_len {
+        let center = i.to_f64() * ratio
+        let lo = if center > radius { (center - radius).to_u64() } else { 0 }
+        let hi = std.num.min((center + radius).to_u64() + 1, x.len())
+        let sum: f64 = 0.0
+        let wsum: f64 = 0.0
+        for j in lo..hi {
+            let d = (center - j.to_f64()).abs()
+            if d >= radius { continue }
+            let pos = d * inv_radius
+            let idx = pos.to_u64()
+            if idx >= steps { continue }
+            let frac = pos - idx.to_f64()
+            let w = table[idx] + (table[idx + 1] - table[idx]) * frac
+            sum += x[j].to_f64() * w
+            wsum += w
+        }
+        out.push((if wsum != 0.0 { sum / wsum } else { 0.0 }).to_f32())
+    }
+    out
+}
+
+fn is_extensible_pcm_or_float(b: [u8], at: u64) -> bool {
+    let tail: [u8; 14] = [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+    for i in 0u64..14 { if b[at + 2 + i] != tail[i] { return false } }
+    true
+}
+
+/// Decodes a WAV file's bytes to mono 16 kHz floats. Supports 8/16/24/32-bit PCM, 32-bit IEEE float,
+/// WAVE_FORMAT_EXTENSIBLE, any channel count, and any sample rate (1 kHz to 384 kHz).
+pub fn decode_wav(b: [u8]) -> Vec<f32> fails { ears.tensors.Wrong } {
+    let wrong = "not a supported WAV file (PCM 8/16/24/32-bit or IEEE float32)"
+    // RIFF....WAVE, then chunks: a name, a length, that many bytes (padded to even)
     if b.len() < 12 || ears.tensors.u32_at(b, 0) != 0x46464952 || ears.tensors.u32_at(b, 8) != 0x45564157 { fail ears.tensors.Wrong { why: wrong } }
     let at: u64 = 12
-    let good = false
+    let has_fmt = false
+    let fmt: u64 = 0
+    let channels: u64 = 0
+    let rate: u64 = 0
+    let block_align: u64 = 0
+    let bits: u64 = 0
+    let has_data = false
+    let data_start: u64 = 0
+    let data_end: u64 = 0
     while at + 8 <= b.len() {
         let name = ears.tensors.u32_at(b, at)
-        let end = std.num.min(at + 8 + ears.tensors.u32_at(b, at + 4).to_u64(), b.len())
+        let size = ears.tensors.u32_at(b, at + 4).to_u64()
+        let end = if size > b.len() - (at + 8) { b.len() } else { at + 8 + size }
         if name == 0x20746d66 && end - at >= 24 {
-            good = b[at + 8] == 1 && b[at + 10] == 1 && ears.tensors.u32_at(b, at + 12) == 16000 && b[at + 22] == 16
+            fmt = u16_at(b, at + 8)
+            channels = u16_at(b, at + 10)
+            rate = ears.tensors.u32_at(b, at + 12).to_u64()
+            block_align = u16_at(b, at + 20)
+            bits = u16_at(b, at + 22)
+            if fmt == 0xFFFE {
+                if end - at >= 48 && is_extensible_pcm_or_float(b, at + 32) { fmt = u16_at(b, at + 32) } else { fmt = 0 }
+            }
+            has_fmt = true
         }
-        if name == 0x61746164 && good {
-            let x = Vec.with_capacity<f32>((end - at - 8) / 2)
-            for i in 0..(end - at - 8) / 2 { x.push(sample(b, at + 8 + 2 * i)) }
-            return x
+        if name == 0x61746164 && !has_data {
+            has_data = true
+            data_start = at + 8
+            data_end = end
         }
-        at = end + end % 2
+        at = end + size % 2
     }
-    fail ears.tensors.Wrong { why: wrong }
+    if !has_fmt || !has_data { fail ears.tensors.Wrong { why: wrong } }
+    let valid_fmt = (fmt == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (fmt == 3 && bits == 32)
+    let bytes_per_sample = bits / 8
+    if !valid_fmt || channels == 0 || rate < 1000 || rate > 384000 { fail ears.tensors.Wrong { why: wrong } }
+    let min_stride = channels * bytes_per_sample
+    let stride = if block_align >= min_stride { block_align } else { min_stride }
+    let frames = (data_end - data_start) / stride
+    // Fast path: 16 kHz mono 16-bit PCM
+    if fmt == 1 && channels == 1 && rate == RATE && bits == 16 && stride == 2 {
+        let x = Vec.with_capacity<f32>(frames)
+        for i in 0..frames { x.push(sample(b, data_start + 2 * i)) }
+        return x
+    }
+    let mono = Vec.with_capacity<f32>(frames)
+    let inv_ch = 1.0 / channels.to_f32()
+    for i in 0..frames {
+        let base = data_start + i * stride
+        let sum: f32 = 0.0
+        for c in 0..channels { sum += pcm_sample(b, base + c * bytes_per_sample, fmt, bits) }
+        mono.push(sum * inv_ch)
+    }
+    if rate == RATE { mono } else { resample(mono, rate, RATE) }
+}
+
+/// The sound of a WAV file as mono 16 kHz floats.
+pub fn sound(path: str) -> Vec<f32> needs { std.sys.Fs } fails { ears.tensors.Wrong } {
+    let b = read(path)?
+    decode_wav(b) catch { e => fail ears.tensors.Wrong { why: "$path: ${e.why}" } }
 }
 
 /// Scales `x` so its RMS loudness matches `target_db` (dBFS), capping gain at 20x and clipping to [-1, 1].
