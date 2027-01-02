@@ -87,6 +87,7 @@ fn load(b: [u8], path: str) -> Kind needs { ears.card.Cards, std.tasks.Tasks } f
     if name.starts_with("parakeet") || name == "gigaam" { return .Fast(ears.fast.Fast.load(g, b)?) }
     if name == "whisper" { return .Whisper(ears.whisper.Whisper.load(g, b)?) }
     if name == "canary" { return .Canary(ears.canary.Canary.load(g, b)?) }
+    if name == "cohere_asr" { return .Canary(ears.canary.Canary.cohere(g, b)?) }
     if name == "cohere_v2" { return .Cohere(ears.cohere.Cohere.load(g, b)?) }
     if ears.more.known(name) { return .More(ears.more.More.load(g, b)?) }
     fail ears.tensors.Wrong { why: "model file: $name is not a model known here" }

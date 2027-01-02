@@ -16,6 +16,8 @@ pub struct Canary {
     places: u64,
     names: Vec<str>,
     end: u64,
+    /// What comes before all it is told, if anything.
+    lead: str,
 }
 
 fn Pen.step(m: Pen, id: u64, at: u64, mut desk: ears.writer.Desk) -> Vec<f32> needs { std.tasks.Tasks } {
@@ -70,7 +72,7 @@ pub fn Canary.hear(m: Canary, x: [f32], language: str) -> str needs { ears.card.
 fn Canary.told(m: Canary, language: str) -> Vec<u64> {
     let l = if m.knows(language) { language.clone() } else { "en" }
     let out: Vec<u64> = []
-    for k in ["<|startofcontext|>", "<|startoftranscript|>", "<|emo:undefined|>", "<|$l|>", "<|$l|>", "<|pnc|>", "<|noitn|>", "<|notimestamp|>", "<|nodiarize|>"] {
+    for k in [m.lead.clone(), "<|startofcontext|>", "<|startoftranscript|>", "<|emo:undefined|>", "<|$l|>", "<|$l|>", "<|pnc|>", "<|noitn|>", "<|notimestamp|>", "<|nodiarize|>"] {
         if m.find(k) is .Some(id) { out.push(id) }
     }
     out
@@ -96,6 +98,29 @@ fn Canary.spell(m: Canary, said: [u64]) -> str {
     std.text.show(out.replace("▁", " ").trim())
 }
 
+/// Cohere Transcribe, the first one, which is made the same way and named another.
+pub fn Canary.cohere(g: ears.gguf.Gguf, b: [u8]) -> Canary needs { ears.card.Cards, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let s = "stt.cohere.decoder"
+    if g.word("$s.activation", "relu") != "relu" { fail ears.tensors.Wrong { why: "model file: not a Cohere Transcribe known here" } }
+    let ear = ears.fast.Ear.load(g, b, "stt.cohere.encoder")?
+    let d = g.setting("$s.hidden_size", 32, 4096)?
+    let places = g.setting("$s.max_seq_len", 16, 4096)?
+    let all = g.size("dec.embed.token.weight") / d
+    if g.pieces.len() < all || all == 0 { fail ears.tensors.shape() }
+    let names = ears.writer.Names { own_norm: "norm_self", own: "self_attn", cross_norm: "norm_cross", cross: "cross_attn", out: "out", norm: "norm_ff", up: "ff.dense_in", down: "ff.dense_out" }
+    let out = g.linear(b, "dec.embed.token", all, d)?
+    out.b = g.vec(b, "head.bias", all)?
+    let pen = Pen {
+        bridge: [g.linear(b, "enc_dec_proj", d, ear.d)?],
+        embed: g.rows(b, "dec.embed.token.weight", all, d)?,
+        places: g.vec(b, "dec.embed.pos_enc", places * d)?,
+        norm: ears.fast.Norm.load(g, b, "dec.embed.norm", d)?,
+        writer: ears.writer.Writer.load(g, b, "dec.blocks", s, "dec.final_norm", names, d, g.setting("$s.inner_size", 32, 16384)?, true)?,
+        out,
+    }
+    Canary { ear, pen: [pen], places, names: g.pieces.clone(), end: g.setting("tokenizer.ggml.eos_token_id", 1, all - 1)?, lead: "▁" }
+}
+
 /// The model of the GGUF file whose bytes are `b`.
 pub fn Canary.load(g: ears.gguf.Gguf, b: [u8]) -> Canary needs { ears.card.Cards, std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let ear = ears.fast.Ear.load(g, b, "stt.canary.encoder")?
@@ -119,7 +144,7 @@ pub fn Canary.load(g: ears.gguf.Gguf, b: [u8]) -> Canary needs { ears.card.Cards
             out: g.linear(b, "dec.head", all, d)?,
         })
     }
-    let m = Canary { ear, pen, places, names: g.pieces.clone(), end: g.setting("tokenizer.ggml.eos_token_id", 1, all - 1)? }
+    let m = Canary { ear, pen, places, names: g.pieces.clone(), end: g.setting("tokenizer.ggml.eos_token_id", 1, all - 1)?, lead: "" }
     if m.told("en").len() == 0 { fail ears.tensors.Wrong { why: "model file: not a Canary known here" } }
     m
 }
