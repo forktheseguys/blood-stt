@@ -209,24 +209,8 @@ fn Zap.run(m: Zap, bands: [f32], n: u64, bins: u64, d: u64, language: str) -> (V
 pub fn Giga.hear(m: Giga, x: [f32], language: str) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
     let size = m.waves.k
     if x.len() < size { return (Vec.new(), 0) }
-    let n = (x.len() - size) / HOP + 1
     let bins = m.bands.n
-    let half = m.bands.k
-    let bands = Vec.filled<f32>(n * bins, 0.0)
-    let b = ears.par.block(n, n * size * 2 * half)
-    std.tasks.par_for_chunks_mut(mut bands, b * bins, { c: u64, mut o: [f32] => {
-        let r = o.len() / bins
-        let see = Vec.with_capacity<f32>(r * size)
-        for i in c * b..c * b + r { ears.num.append(mut see, x[i * HOP..i * HOP + size]) }
-        let z = m.waves.times(see, r, [])
-        let p = Vec.with_capacity<f32>(r * half)
-        for i in 0..r { for k in 0..half {
-            let (re, im) = (z[i * 2 * half + k], z[(i * 2 + 1) * half + k])
-            p.push(re * re + im * im)
-        } }
-        m.bands.run(p, r, [], mut o)
-        for i in 0..o.len() { o[i] = ears.num.log(o[i].max(0.000000001)) }
-    } })
+    let (bands, n) = ears.parts.heard(x, m.waves, m.bands, size, HOP, 0.000000001)
     if m.zap.len() > 0 { return m.zap[0].run(bands, n, bins, m.d, language) }
     let s = m.plain[0]
     let t1 = (n - 1) / 2 + 1

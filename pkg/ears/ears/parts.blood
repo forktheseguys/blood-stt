@@ -135,3 +135,27 @@ pub fn waves(window: [f32], fft: u64) -> ears.linear.Packed {
     } }
     ears.linear.Packed.from_rows(out, 2 * half, n)
 }
+
+/// The logarithm of what each band of `bands` holds of the sound, no less than that of `least`, a row for each `size`
+/// samples every `hop`, and how many rows. `waves`: what `waves` gives.
+pub fn heard(x: [f32], waves: ears.linear.Packed, bands: ears.linear.Packed, size: u64, hop: u64, least: f32) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let n = (x.len() - size) / hop + 1
+    let bins = bands.n
+    let half = bands.k
+    let out = Vec.filled<f32>(n * bins, 0.0)
+    let b = ears.par.block(n, n * size * 2 * half)
+    std.tasks.par_for_chunks_mut(mut out, b * bins, { c: u64, mut o: [f32] => {
+        let r = o.len() / bins
+        let see = Vec.with_capacity<f32>(r * size)
+        for i in c * b..c * b + r { ears.num.append(mut see, x[i * hop..i * hop + size]) }
+        let z = waves.times(see, r, [])
+        let p = Vec.with_capacity<f32>(r * half)
+        for i in 0..r { for k in 0..half {
+            let (re, im) = (z[i * 2 * half + k], z[(i * 2 + 1) * half + k])
+            p.push(re * re + im * im)
+        } }
+        bands.run(p, r, [], mut o)
+        for i in 0..o.len() { o[i] = ears.num.log(o[i].max(least)) }
+    } })
+    (out, n)
+}

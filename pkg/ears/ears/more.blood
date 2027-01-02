@@ -6,10 +6,11 @@ pub enum More {
     Qwen(ears.qwen.Qwen)
     Sense(ears.sanm.Sense)
     Fun(ears.sanm.Fun)
+    Med(ears.medasr.Med)
 }
 
 /// Is the model of this name here?
-pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" || name == "sensevoice" || name == "funasr_nano" }
+pub fn known(name: str) -> bool { name == "moonshine" || name == "qwen3_asr" || name == "sensevoice" || name == "funasr_nano" || name == "medasr" }
 
 pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
     let name = g.word("general.architecture", "")
@@ -17,6 +18,7 @@ pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } f
     if name == "qwen3_asr" { return .Qwen(ears.qwen.Qwen.load(g, b)?) }
     if name == "sensevoice" { return .Sense(ears.sanm.Sense.load(g, b)?) }
     if name == "funasr_nano" { return .Fun(ears.sanm.Fun.load(g, b)?) }
+    if name == "medasr" { return .Med(ears.medasr.Med.load(g, b)?) }
     fail ears.tensors.Wrong { why: "model file: $name is not a model known here" }
 }
 
@@ -27,5 +29,6 @@ pub fn More.hear(m: More, x: [f32], language: str) -> ears.whisper.Said needs { 
         .Qwen(k) => k.hear(x, language)
         .Sense(k) => k.hear(x, language)
         .Fun(k) => k.hear(x, language)
+        .Med(k) => k.hear(x)
     }
 }
