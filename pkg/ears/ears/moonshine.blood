@@ -1,0 +1,117 @@
+//! Moonshine (Useful Sensors), written from its published architecture: small models for one language each, which
+//! hear the sound itself rather than its bands.
+namespace ears.moonshine
+
+pub struct Moonshine {
+    first: ears.linear.Linear,
+    w: Vec<f32>,
+    b: Vec<f32>,
+    second: ears.linear.Linear,
+    third: ears.linear.Linear,
+    layers: Vec<Layer>,
+    last: ears.teller.Level,
+    d: u64,
+    heads: u64,
+    turn: ears.teller.Turn,
+    teller: ears.teller.Teller,
+    names: Vec<str>,
+    start: u64,
+    end: u64,
+    most: u64,
+}
+
+struct Layer { norm: ears.teller.Level, qkv: ears.linear.Linear, out: ears.linear.Linear, after: ears.teller.Level, up: ears.linear.Linear, down: ears.linear.Linear }
+
+fn Layer.run(s: Layer, mut x: [f32], t: u64, d: u64, h: u64, turn: ears.teller.Turn, by: [f32]) needs { std.tasks.Tasks } {
+    let y = x.to_vec()
+    s.norm.run(mut y)
+    let all = s.qkv.apply(y, t)
+    for i in 0..t { turn.run(mut all[i * 3 * d..(i * 3 + 2) * d], d / h, by[i * turn.part..(i + 1) * turn.part]) }
+    let seen = ears.parts.look(ears.parts.cut(all, 3 * d, 0, d), ears.parts.cut(all, 3 * d, d, 2 * d), ears.parts.cut(all, 3 * d, 2 * d, 3 * d), t, t, h, [])
+    ears.num.add(mut x, s.out.apply(seen, t))
+    let b = ears.par.block(t, 2 * t * d * s.up.n())
+    std.tasks.par_for_chunks_mut(mut x, b * d, { _: u64, mut o: [f32] => {
+        let r = o.len() / d
+        let y = o.to_vec()
+        s.after.run(mut y)
+        let z = s.up.here(y, r)
+        ears.num.gelu(mut z)
+        ears.num.add(mut o, s.down.here(z, r))
+    } })
+}
+
+/// What is said in `x` (16 kHz, 30 s at most).
+pub fn Moonshine.hear(m: Moonshine, x: [f32]) -> str needs { std.tasks.Tasks } {
+    if x.len() < 1600 { return "" }
+    let d = m.d
+    let t = (x.len() - 127) / 64 + 1
+    let y = m.first.apply(ears.parts.see(x, x.len(), 1, 127, 0, 64, t), t)
+    ears.num.tanhs(mut y)
+    // brought to mean 0 and variance 1 over the whole
+    let mean = ears.num.total(y) / y.len().to_f32()
+    for i in 0..y.len() { y[i] -= mean }
+    let size = ears.num.dot(y, y) / y.len().to_f32() + 0.00001
+    ears.num.scale(mut y, 1.0 / size.sqrt())
+    for i in 0..t {
+        ears.num.times(mut y[i * d..(i + 1) * d], m.w)
+        ears.num.add(mut y[i * d..(i + 1) * d], m.b)
+    }
+    let t2 = (t - 7) / 3 + 1
+    let z = m.second.apply(ears.parts.see(y, t, d, 7, 0, 3, t2), t2)
+    ears.num.gelu(mut z)
+    let t3 = (t2 - 3) / 2 + 1
+    let y = m.third.apply(ears.parts.see(z, t2, 2 * d, 3, 0, 2, t3), t3)
+    ears.num.gelu(mut y)
+    let by = ears.fast.turns(0, t3, m.turn.part, m.turn.base)
+    for l in m.layers { l.run(mut y, t3, d, m.heads, m.turn, by) }
+    m.last.run(mut y)
+    let desk = m.teller.sit(y, t3)
+    let first = m.teller.feed(mut desk, m.teller.row(m.start), 1)
+    // nobody says more than 20 pieces a second, in any language
+    ears.teller.words_of(m.names, m.teller.write(mut desk, first, [m.end], std.num.min(m.most - 1, x.len() / 800 + 8)))
+}
+
+pub fn Moonshine.load(g: ears.gguf.Gguf, b: [u8]) -> Moonshine needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let s = "stt.moonshine"
+    let d = g.setting("$s.encoder.d_model", 32, 4096)?
+    let heads = g.setting("$s.encoder.n_heads", 1, 64)?
+    let of = g.setting("$s.decoder.n_heads", 1, 64)?
+    if d % 32 != 0 || d % heads != 0 || d % of != 0 || g.setting("$s.decoder.d_model", d, d)? != d { fail ears.tensors.shape() }
+    let wide = g.setting("$s.encoder.ffn_dim", 32, 16384)?
+    let part = g.number("$s.partial_rotary_factor", 1.0)
+    let base = g.number("$s.rope_theta", 10000.0)
+    let words = g.setting("$s.decoder.vocab_size", 1000, 1 << 20)?
+    if g.pieces.len() < words || !(part > 0.1 && part <= 1.0) { fail ears.tensors.shape() }
+    let layers: Vec<Layer> = []
+    for l in 0..g.setting("$s.encoder.n_layers", 1, 128)? {
+        let k = "enc.blocks.$l"
+        layers.push(Layer {
+            norm: ears.teller.Level.load(g, b, "$k.norm_attn", d, 0.00001, true)?,
+            qkv: g.linears(b, ["$k.attn.q", "$k.attn.k", "$k.attn.v"], d, d)?,
+            out: g.linear(b, "$k.attn.out", d, d)?,
+            after: ears.teller.Level.load(g, b, "$k.norm_ffn", d, 0.00001, true)?,
+            up: g.linear(b, "$k.ffn.fc1", wide, d)?,
+            down: g.linear(b, "$k.ffn.fc2", d, wide)?,
+        })
+    }
+    let names = ears.teller.Names { own_norm: "norm_self", own: "self_attn", cross_norm: "norm_cross", cross: "cross_attn", out: "out", norm: "norm_ffn", up: ["ffn.fc1"], down: "ffn.fc2" }
+    let few = g.setting("$s.decoder.n_kv_heads", 1, 64)?
+    let shape = ears.teller.Shape { layers: g.setting("$s.decoder.n_layers", 1, 128)?, d, wide: g.setting("$s.decoder.ffn_dim", 32, 16384)?, heads: of, few, e: d / of, words, turn: ears.teller.Turn { part: ((d / of).to_f64() * part).to_u64() / 2 * 2, base, pairs: true }, least: 0.00001, even: true, late: true }
+    Moonshine {
+        first: g.floats(b, "enc.conv.0", d, 127)?,
+        w: g.vec(b, "enc.conv.norm.weight", d)?,
+        b: g.vec(b, "enc.conv.norm.bias", d)?,
+        second: g.floats(b, "enc.conv.1", 2 * d, 7 * d)?,
+        third: g.floats(b, "enc.conv.2", d, 6 * d)?,
+        layers,
+        last: ears.teller.Level.load(g, b, "enc.final_norm", d, 0.00001, true)?,
+        d,
+        heads,
+        turn: ears.teller.Turn { part: ((d / heads).to_f64() * part).to_u64() / 2 * 2, base, pairs: true },
+        teller: ears.teller.Teller.load(g, b, "dec.blocks", "dec.final_norm", "dec.token_embd", "dec.output", names, shape)?,
+        names: g.pieces.clone(),
+        start: g.setting("$s.decoder_start_token_id", 0, words - 1)?,
+        end: g.setting("$s.eos_token_id", 0, words - 1)?,
+        most: g.setting("$s.decoder.max_position_embeddings", 16, 1 << 20)?,
+    }
+}

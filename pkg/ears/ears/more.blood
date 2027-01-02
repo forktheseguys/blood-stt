@@ -1,0 +1,22 @@
+//! The models that write words one after the other and run on the processor only: one place to open and hear them all.
+namespace ears.more
+
+pub enum More {
+    Moonshine(ears.moonshine.Moonshine)
+}
+
+/// Is the model of this name here?
+pub fn known(name: str) -> bool { name == "moonshine" }
+
+pub fn More.load(g: ears.gguf.Gguf, b: [u8]) -> More needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let name = g.word("general.architecture", "")
+    if name == "moonshine" { return .Moonshine(ears.moonshine.Moonshine.load(g, b)?) }
+    fail ears.tensors.Wrong { why: "model file: $name is not a model known here" }
+}
+
+/// What is said in `x` (16 kHz, 30 s at most). `language`: a code ("fr"), or "" for it to find.
+pub fn More.hear(m: More, x: [f32], language: str) -> ears.whisper.Said needs { std.tasks.Tasks } {
+    match m {
+        .Moonshine(k) => ears.whisper.Said { text: k.hear(x), language: "" }
+    }
+}

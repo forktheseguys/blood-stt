@@ -25,6 +25,7 @@ enum Kind {
     Whisper(ears.whisper.Whisper)
     Canary(ears.canary.Canary)
     Cohere(ears.cohere.Cohere)
+    More(ears.more.More)
 }
 
 pub struct Large {
@@ -87,6 +88,7 @@ fn load(b: [u8], path: str) -> Kind needs { ears.card.Cards, std.tasks.Tasks } f
     if name == "whisper" { return .Whisper(ears.whisper.Whisper.load(g, b)?) }
     if name == "canary" { return .Canary(ears.canary.Canary.load(g, b)?) }
     if name == "cohere_v2" { return .Cohere(ears.cohere.Cohere.load(g, b)?) }
+    if ears.more.known(name) { return .More(ears.more.More.load(g, b)?) }
     fail ears.tensors.Wrong { why: "model file: $name is not a model known here" }
 }
 
@@ -96,6 +98,7 @@ pub fn Large.away(m: Large) -> str {
     if m.kind is .Whisper(w) { return w.away.clone() }
     if m.kind is .Canary(c) { return c.ear.away.clone() }
     if m.kind is .Cohere(c) { return c.ear.away.clone() }
+    if m.kind is .More(_) { return "this model is not written for the graphics card" }
     ""
 }
 
@@ -255,7 +258,7 @@ fn Large.written_biased(m: Large, x: [f32], a: u64, b: u64, hotwords: [str]) -> 
     let sound = x[a * FRAME..std.num.min(b, x.len() / FRAME) * FRAME]
     let said = if m.kind is .Whisper(w) { w.hear(sound, m.language) } else if m.kind is .Canary(c) {
         ears.whisper.Said { text: c.hear(sound, m.language), language: "" }
-    } else if m.kind is .Cohere(c) { ears.whisper.Said { text: c.hear_biased(sound, m.language, hotwords), language: "" } } else { return out }
+    } else if m.kind is .Cohere(c) { ears.whisper.Said { text: c.hear_biased(sound, m.language, hotwords), language: "" } } else if m.kind is .More(k) { k.hear(sound, m.language) } else { return out }
     if said.text == "" { return out }
     out.push(ears.text.Word { w: said.text, t: a.to_f64() / 25.0, te: b.to_f64() / 25.0, tw: b.to_f64() / 25.0, ts: Vec.new(), join: false, language: said.language })
     out

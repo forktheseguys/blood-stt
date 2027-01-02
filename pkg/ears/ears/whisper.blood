@@ -51,8 +51,8 @@ struct Ear {
 pub struct Said { pub text: str = "", pub language: str = "" }
 
 /// The bands of the sound every 10 ms, for `n` frames, silence past its end.
-pub fn Whisper.listen(m: Whisper, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
-    let bins = m.bands.len()
+pub fn listen(waves: ears.linear.Packed, all: [ears.fast.Band], x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let bins = all.len()
     let out = Vec.filled<f32>(n * bins, 0.0)
     let b = ears.par.block(n, n * FFT * (FFT + 2))
     std.tasks.par_for_chunks_mut(mut out, b * bins, { c: u64, mut o: [f32] => {
@@ -66,16 +66,16 @@ pub fn Whisper.listen(m: Whisper, x: [f32], n: u64) -> Vec<f32> needs { std.task
                 if p < x.len() { see[i * FFT + j] = x[p] }
             }
         }
-        let z = m.waves.times(see, r, [])
+        let z = waves.times(see, r, [])
         let half = FFT / 2 + 1
         for i in 0..r {
             let row = z[i * 2 * half..(i + 1) * 2 * half]
             for q in 0..bins {
                 let e: f32 = 0.0
-                let first = m.bands[q].first
-                for k in 0..m.bands[q].w.len() {
+                let first = all[q].first
+                for k in 0..all[q].w.len() {
                     let (re, im) = (row[first + k], row[half + first + k])
-                    e += m.bands[q].w[k] * (re * re + im * im)
+                    e += all[q].w[k] * (re * re + im * im)
                 }
                 o[i * bins + q] = ears.num.log(e.max(0.0000000001)) / 2.3025851
             }
@@ -85,6 +85,8 @@ pub fn Whisper.listen(m: Whisper, x: [f32], n: u64) -> Vec<f32> needs { std.task
     ears.num.map8(mut out, { v => (ears.num.max8(v, std.simd.f32x8.splat(least)) + std.simd.f32x8.splat(4.0)) * std.simd.f32x8.splat(0.25) })
     out
 }
+
+pub fn Whisper.listen(m: Whisper, x: [f32], n: u64) -> Vec<f32> needs { std.tasks.Tasks } { listen(m.waves, m.bands, x, n) }
 
 /// What the sound becomes: rows of d, and how many (none when the graphics card gave up).
 fn Whisper.encode(m: Whisper, sound: [f32], rest: u64) -> (Vec<f32>, u64) needs { ears.card.Cards, std.tasks.Tasks } {
@@ -198,9 +200,11 @@ fn Whisper.write(m: Whisper, x: [f32], language: str, rest: u64) -> (Said, bool)
 }
 
 /// The text of these pieces, whose letters stand for bytes.
-fn Whisper.spell(m: Whisper, said: [u64]) -> str {
+fn Whisper.spell(m: Whisper, said: [u64]) -> str { spelled(m.names, said) }
+
+pub fn spelled(names: [str], said: [u64]) -> str {
     let out: Vec<u8> = []
-    for id in said { for v in ears.text.scalars(m.names[id]) {
+    for id in said { for v in ears.text.scalars(names[id]) {
         // the bytes that are no letter by themselves come after U+0100, in their order
         let byte = if v < 256 { v } else if v < 256 + 33 { v - 256 } else if v < 256 + 67 { v - 256 - 33 + 127 } else { 173 }
         out.push(byte.to_u8())
@@ -213,6 +217,13 @@ pub fn tongues(g: ears.gguf.Gguf, first: u64, all: u64) -> u64 {
     let n: u64 = 0
     while first + n < std.num.min(all, g.pieces.len()) && g.pieces[first + n].len() <= 7 && g.pieces[first + n].starts_with("<|") { n += 1 }
     n
+}
+
+/// Those of 400 samples under a round window.
+pub fn waves() -> ears.linear.Packed {
+    let w = Vec.with_capacity<f32>(FFT)
+    for j in 0..FFT { w.push((0.5 - 0.5 * (2.0 * std.f64.PI * j.to_f64() / FFT.to_f64()).cos()).to_f32()) }
+    ears.parts.waves(w, FFT)
 }
 
 /// The model of the GGUF file whose bytes are `b`.
@@ -232,16 +243,6 @@ pub fn Whisper.load(g: ears.gguf.Gguf, b: [u8]) -> Whisper needs { ears.card.Car
     let task: Vec<u64> = []
     if tongues > 0 { task.push(g.setting("stt.whisper.transcribe_token_id", 1, all - 1)?) }
     task.push(plain)
-    let half = FFT / 2 + 1
-    let waves = Vec.filled<f32>(2 * half * FFT, 0.0)
-    for j in 0..FFT {
-        let w = 0.5 - 0.5 * (2.0 * std.f64.PI * j.to_f64() / FFT.to_f64()).cos()
-        for k in 0..half {
-            let turn = 2.0 * std.f64.PI * (j * k % FFT).to_f64() / FFT.to_f64()
-            waves[k * FFT + j] = (w * turn.cos()).to_f32()
-            waves[(half + k) * FFT + j] = (w * turn.sin()).to_f32()
-        }
-    }
     let never: Vec<u64> = []
     for k in g.lists.get("stt.whisper.suppress_tokens") ?? [] { if k < all { never.push(k) } }
     let not_first: Vec<u64> = []
@@ -268,7 +269,7 @@ pub fn Whisper.load(g: ears.gguf.Gguf, b: [u8]) -> Whisper needs { ears.card.Car
     }
     Whisper {
         bands: ears.fast.bands_of(bins, FFT),
-        waves: ears.linear.Packed.from_rows(waves, 2 * half, FFT),
+        waves: waves(),
         ear,
         card,
         away: place.wrong,
