@@ -1,0 +1,161 @@
+//! Steps that several models share: convolutions, and rows that look at one another.
+namespace ears.parts
+
+/// What a convolution along time sees: for each frame kept, `size` frames of each channel, one channel after the
+/// other, silence past the ends. `pad`: the empty frames before the first.
+pub fn see(x: [f32], t: u64, ch: u64, size: u64, pad: u64, stride: u64, to: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(to * ch * size, 0.0)
+    let b = ears.par.block(to, to * ch * size)
+    std.tasks.par_for_chunks_mut(mut out, b * ch * size, { c: u64, mut o: [f32] => {
+        for r in 0..o.len() / (ch * size) { for j in 0..size {
+            let at = (c * b + r) * stride + j
+            if at < pad || at >= t + pad { continue }
+            let from = (at - pad) * ch
+            for i in 0..ch { o[(r * ch + i) * size + j] = x[from + i] }
+        } }
+    } })
+    out
+}
+
+/// A convolution over `high` frames and `wide` bands. The weights of an output go by channel, then frame, then band.
+pub struct Flat { pub w: ears.linear.Linear, pub high: u64, pub wide: u64, pub top: u64, pub side: u64, pub stride: u64 }
+
+/// `after`: the empty frames that follow the last. `x`: t frames of f bands of ch channels. Gives the same, and its frames and bands.
+pub fn Flat.run(s: Flat, x: [f32], t: u64, f: u64, ch: u64, after: u64) -> (Vec<f32>, u64, u64) needs { std.tasks.Tasks } {
+    let to = (t + s.top + after - s.high) / s.stride + 1
+    let fo = (f + 2 * s.side - s.wide) / s.stride + 1
+    let n = s.w.n()
+    let k = ch * s.high * s.wide
+    let out = Vec.filled<f32>(to * fo * n, 0.0)
+    let b = ears.par.block(to, to * fo * n * k)
+    std.tasks.par_for_chunks_mut(mut out, b * fo * n, { c: u64, mut o: [f32] => {
+        let see = Vec.filled<f32>(fo * k, 0.0)
+        for r in 0..o.len() / (fo * n) {
+            for v in 0..see.len() { see[v] = 0.0 }
+            for i in 0..s.high {
+                let a = (c * b + r) * s.stride + i
+                if a < s.top || a >= t + s.top { continue }
+                for q in 0..fo { for j in 0..s.wide {
+                    let e = q * s.stride + j
+                    if e < s.side || e >= f + s.side { continue }
+                    let from = ((a - s.top) * f + e - s.side) * ch
+                    for p in 0..ch { see[q * k + (p * s.high + i) * s.wide + j] = x[from + p] }
+                } }
+            }
+            s.w.run(see, fo, mut o[r * fo * n..(r + 1) * fo * n])
+        }
+    } })
+    (out, to, fo)
+}
+
+/// Each channel by itself over `w.len() / ch` frames, whose weights are rows of one a channel; `before` of them come before its own.
+pub fn along(x: [f32], t: u64, ch: u64, w: [f32], b: [f32], before: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let sees = w.len() / ch
+    let out = Vec.filled<f32>(t * ch, 0.0)
+    let n = ears.par.block(t, t * ch * sees)
+    std.tasks.par_for_chunks_mut(mut out, n * ch, { c: u64, mut o: [f32] => {
+        for r in 0..o.len() / ch {
+            if b.len() > 0 { ears.num.put(mut o[r * ch..(r + 1) * ch], b) }
+            for j in 0..sees {
+                let at = c * n + r + j
+                if at < before || at >= t + before { continue }
+                ears.fast.fold(mut o[r * ch..(r + 1) * ch], x[(at - before) * ch..(at - before + 1) * ch], w[j * ch..(j + 1) * ch])
+            }
+        }
+    } })
+    out
+}
+
+/// What each of the `t` rows takes from the `n` rows it looks at, by `h` heads: `q` has rows of h keys of e, `k` too, `v`
+/// of h values of w. Row i sees those from `sight[i]`.0 to .1, all of them when it is empty.
+pub fn look(q: [f32], k: [f32], v: [f32], t: u64, n: u64, h: u64, sight: [(u64, u64)]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let e = q.len() / t / h
+    let w = v.len() / n / h
+    let seen = Vec.filled<f32>(h * t * w, 0.0)
+    let less = 1.0 / e.to_f32().sqrt()
+    let b = ears.par.block(h, h * t * n * (e + w))
+    std.tasks.par_for_chunks_mut(mut seen, b * t * w, { c: u64, mut o: [f32] => { for z in 0..o.len() / (t * w) {
+        let head = c * b + z
+        let keys = ears.linear.Packed.from_rows_at(k, h * e, head * e, n, e)
+        let vals = ears.linear.Packed.from_cols_at(v, h * w, head * w, n, w)
+        let i: u64 = 0
+        while i < t {
+            let r = std.num.min(t - i, 32)
+            let ask = Vec.with_capacity<f32>(r * e)
+            for j in i..i + r { ears.num.append(mut ask, q[(j * h + head) * e..(j * h + head + 1) * e]) }
+            ears.num.scale(mut ask, less)
+            let a = keys.times(ask, r, [])
+            for j in 0..r {
+                let (from, to) = if sight.len() > 0 { sight[i + j] } else { (0u64, n) }
+                ears.num.softmax(mut a[j * n + from..j * n + to])
+                for p in j * n..j * n + from { a[p] = 0.0 }
+                for p in j * n + to..(j + 1) * n { a[p] = 0.0 }
+            }
+            vals.run(a, r, [], mut o[(z * t + i) * w..(z * t + i + r) * w])
+            i += r
+        }
+    } } })
+    let out = Vec.with_capacity<f32>(t * h * w)
+    for i in 0..t { for z in 0..h { ears.num.append(mut out, seen[(z * t + i) * w..(z * t + i + 1) * w]) } }
+    out
+}
+
+/// Each row brought to size 1, then each value times `w`.
+pub fn sized(mut y: [f32], w: [f32], least: f32) {
+    let d = w.len()
+    for i in 0..y.len() / d {
+        let r = i * d
+        let size = ears.num.dot(y[r..r + d], y[r..r + d]) / d.to_f32() + least
+        ears.num.scale(mut y[r..r + d], 1.0 / size.sqrt())
+        ears.num.times(mut y[r..r + d], w)
+    }
+}
+
+/// Columns `from` to `to` of rows of `n`.
+pub fn cut(x: [f32], n: u64, from: u64, to: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(x.len() / n * (to - from))
+    for i in 0..x.len() / n { ears.num.append(mut out, x[i * n + from..i * n + to]) }
+    out
+}
+
+/// The waves of each of the fft / 2 + 1 frequencies over the samples of a window of `n`, already under it: the cosines, then the sines.
+pub fn waves(window: [f32], fft: u64) -> ears.linear.Packed {
+    let half = fft / 2 + 1
+    let n = window.len()
+    let out = Vec.filled<f32>(2 * half * n, 0.0)
+    let turn: Vec<(f64, f64)> = []
+    for i in 0..fft {
+        let a = 2.0 * std.f64.PI * i.to_f64() / fft.to_f64()
+        turn.push((a.cos(), a.sin()))
+    }
+    for k in 0..half { for j in 0..n {
+        let (c, s) = turn[j * k % fft]
+        out[k * n + j] = (window[j].to_f64() * c).to_f32()
+        out[(half + k) * n + j] = (window[j].to_f64() * s).to_f32()
+    } }
+    ears.linear.Packed.from_rows(out, 2 * half, n)
+}
+
+/// The logarithm of what each band of `bands` holds of the sound, no less than that of `least`, a row for each `size`
+/// samples every `hop`, and how many rows. `waves`: what `waves` gives.
+pub fn heard(x: [f32], waves: ears.linear.Packed, bands: ears.linear.Packed, size: u64, hop: u64, least: f32) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let n = (x.len() - size) / hop + 1
+    let bins = bands.n
+    let half = bands.k
+    let out = Vec.filled<f32>(n * bins, 0.0)
+    let b = ears.par.block(n, n * size * 2 * half)
+    std.tasks.par_for_chunks_mut(mut out, b * bins, { c: u64, mut o: [f32] => {
+        let r = o.len() / bins
+        let see = Vec.with_capacity<f32>(r * size)
+        for i in c * b..c * b + r { ears.num.append(mut see, x[i * hop..i * hop + size]) }
+        let z = waves.times(see, r, [])
+        let p = Vec.with_capacity<f32>(r * half)
+        for i in 0..r { for k in 0..half {
+            let (re, im) = (z[i * 2 * half + k], z[(i * 2 + 1) * half + k])
+            p.push(re * re + im * im)
+        } }
+        bands.run(p, r, [], mut o)
+        for i in 0..o.len() { o[i] = ears.num.log(o[i].max(least)) }
+    } })
+    (out, n)
+}

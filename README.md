@@ -46,6 +46,8 @@
   </tr>
 </table>
 
+Many more models run on the processor: Voxtral, Qwen3-ASR, GigaAM, Moonshine, Granite Speech, SenseVoice, Nemotron and others. [The whole list](MODELS.md).
+
 <a id="next-to-the-original"></a>
 
 <br />
@@ -327,7 +329,7 @@ for f in silero_vad.onnx.gz tinylid.bin.gz fr-de.tzf.gz; do
 done
 ```
 
-Write down a file (WAV, one channel, 16 bits, 16 kHz):
+Write down a file (WAV of 8, 16, 24 or 32 bits, at any rate and with any number of channels):
 
 ```sh
 out/blood-stt file fr-de.tzf.gz silero_vad.onnx.gz language=fr voice.wav
@@ -352,6 +354,7 @@ out/blood-stt file parakeet-tdt-0.6b-v3-Q4_K_M.gguf silero_vad.onnx.gz voice.wav
 | TinyASR | `.tzf`, `.tzf.gz` | [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models) |
 | Cohere Transcribe, Parakeet, Canary | `.gguf` | [handy-computer](https://huggingface.co/handy-computer) |
 | Whisper | `.gguf`, and `.bin` of whisper.cpp | [handy-computer](https://huggingface.co/handy-computer), [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp) |
+| The others | `.gguf` | [MODELS.md](MODELS.md) |
 
 ### In your app
 

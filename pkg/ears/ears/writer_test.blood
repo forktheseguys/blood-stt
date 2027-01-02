@@ -1,0 +1,89 @@
+//! Tests for repeat and loop detection (`ears.writer`) and Whisper piece width counting.
+namespace ears.writer_test
+
+/// Encodes raw bytes using Whisper's GPT-2 byte-to-Unicode piece alphabet.
+fn piece_of(b: [u8]) -> str {
+    let out = ""
+    for x in b {
+        let v = x.to_u32()
+        out.push(std.text.from_scalar(if v < 33 { v + 256 } else if v >= 127 && v < 161 { v - 127 + 256 + 33 } else if v == 173 { 256 + 67 } else { v }))
+    }
+    out
+}
+
+test "piece_chars counts Unicode characters across ASCII and multi-byte UTF-8 tokens" {
+    let names = [
+        piece_of([32u8, 'h', 'e', 'l', 'l', 'o']),       // " hello" -> 6 chars
+        piece_of([32u8, 0xc3, 0xa9, 't', 0xc3, 0xa9]),   // " été" -> 4 chars (2 continuation bytes)
+        piece_of([0xe1u8]),                              // 3-byte UTF-8 lead byte -> 1 char
+        piece_of([0x9eu8]),                              // UTF-8 continuation byte -> 0 chars
+        piece_of([0x80u8]),                              // UTF-8 continuation byte -> 0 chars
+        piece_of([0xe1u8, 0x9e, 0x80]),                  // complete 3-byte char (U+1780) -> 1 char
+        piece_of([0xf0u8, 0x9f, 0x98, 0x80]),            // complete 4-byte char -> 1 char
+        piece_of([0xadu8]),                              // soft hyphen (0xAD, continuation byte) -> 0 chars
+    ]
+    let widths = ears.whisper.piece_chars(names)
+    assert widths == [6u8, 4, 1, 0, 0, 1, 1, 0]
+}
+
+test "again detects an 8-piece repeat and ignores shorter ones" {
+    let short = [1u64, 2, 3, 4, 5, 6, 7, 99, 1, 2, 3, 4, 5, 6, 7]
+    assert !ears.writer.again(short)
+    let rep = [1u64, 2, 3, 4, 5, 6, 7, 8, 99, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert ears.writer.again(rep)
+}
+
+test "again_measured matches again on English-width tokens" {
+    let widths = Vec.filled<u8>(20, 4)
+    let no_rep = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert !ears.writer.again_measured(no_rep, widths)
+    // 8 tokens * 4 chars = 32 chars >= 24 -> caught immediately on repeat
+    let rep = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert ears.writer.again_measured(rep, widths)
+    // Empty widths falls back to plain 8-piece check
+    assert ears.writer.again_measured(rep, [])
+}
+
+test "again_measured avoids false triggers on byte-split multi-byte UTF-8 words" {
+    // Model 3-byte UTF-8 characters split into 3 single-byte tokens: lead (1 char), cont (0), cont (0).
+    // Token ids: 0 = lead, 1 = cont-a, 2 = cont-b, 3 = cont-c, 4 = lead-2, 5 = cont-d.
+    let widths = [1u8, 0, 0, 0, 1, 0]
+    // A 3-character word takes 9 byte tokens -> already > 8 tokens, but only 3 characters.
+    let word = [0u64, 1, 2, 0, 1, 3, 4, 5, 2]
+    let filler = [4u64, 5, 3, 0, 2, 1, 4, 5, 1, 0, 3, 2]
+    let said: Vec<u64> = []
+    for k in word { said.push(k) }
+    for k in filler { said.push(k) }
+    for k in word { said.push(k) }
+    // Raw 8-token check false-fires on a single repeated 3-character word...
+    assert ears.writer.again(said)
+    // ...while the character-aware check does not.
+    assert !ears.writer.again_measured(said, widths)
+}
+
+test "again_measured still catches genuine multi-byte restarts" {
+    // 3-byte UTF-8 characters split into 3 tokens each: 24 distinct characters = 72 tokens.
+    let widths = Vec.filled<u8>(100, 0)
+    for i in 0u64..30 { widths[i * 3] = 1 }
+    let phrase: Vec<u64> = []
+    for i in 0u64..24 {
+        phrase.push(i * 3)
+        phrase.push(i * 3 + 1)
+        phrase.push(i * 3 + 2)
+    }
+    let said: Vec<u64> = []
+    for k in phrase { said.push(k) }
+    said.push(90)
+    said.push(91)
+    said.push(92)
+    for k in phrase { said.push(k) }
+    assert ears.writer.again_measured(said, widths)
+}
+
+test "looping and unlooped catch and trim 4x consecutive repeats" {
+    let looped = [10u64, 20, 1, 2, 1, 2, 1, 2, 1, 2]
+    assert ears.writer.looping(looped)
+    assert ears.writer.unlooped(looped) == [10u64, 20, 1, 2]
+    let ok = [10u64, 20, 1, 2, 1, 2, 1, 2]
+    assert !ears.writer.looping(ok)
+}

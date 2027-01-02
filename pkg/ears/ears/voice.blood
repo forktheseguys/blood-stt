@@ -172,25 +172,34 @@ pub fn resample(x: [f32], from_rate: u64, to_rate: u64) -> Vec<f32> {
     }
     table.push(0.0)
     let inv_radius = steps.to_f64() / radius
-    let ratio = from_rate.to_f64() / to_rate.to_f64()
-    for i in 0..out_len {
-        let center = i.to_f64() * ratio
-        let lo = if center > radius { (center - radius).to_u64() } else { 0 }
-        let hi = std.num.min((center + radius).to_u64() + 1, x.len())
-        let sum: f64 = 0.0
-        let wsum: f64 = 0.0
-        for j in lo..hi {
-            let d = (center - j.to_f64()).abs()
-            if d >= radius { continue }
-            let pos = d * inv_radius
+    // The places between two samples come back in turn: what each sample weighs there is worked out once.
+    let (a, b) = (from_rate, to_rate)
+    while b != 0 { let rest = a % b; a = b; b = rest }
+    let (from, turns) = (from_rate / a, to_rate / a)
+    let side = radius.to_u64() + 1
+    let wide = 2 * side + 1
+    let weights = Vec.filled<f32>(turns * wide, 0.0)
+    for p in 0..turns {
+        let past = p.to_f64() / turns.to_f64()
+        let row = Vec.filled<f64>(wide, 0.0)
+        let all: f64 = 0.0
+        for k in 0..wide {
+            let pos = (past + side.to_f64() - k.to_f64()).abs() * inv_radius
             let idx = pos.to_u64()
             if idx >= steps { continue }
-            let frac = pos - idx.to_f64()
-            let w = table[idx] + (table[idx + 1] - table[idx]) * frac
-            sum += x[j].to_f64() * w
-            wsum += w
+            row[k] = table[idx] + (table[idx + 1] - table[idx]) * (pos - idx.to_f64())
+            all += row[k]
         }
-        out.push((if wsum != 0.0 { sum / wsum } else { 0.0 }).to_f32())
+        for k in 0..wide { weights[p * wide + k] = (row[k] / all).to_f32() }
+    }
+    for i in 0..out_len {
+        let at = i * from / turns
+        let w = weights[i * from % turns * wide..(i * from % turns + 1) * wide]
+        if at >= side && at + side < x.len() { out.push(ears.num.dot(x[at - side..at + side + 1], w)); continue }
+        // at both ends, those that are there count for all
+        let (sum, there) = (0.0f32, 0.0f32)
+        for k in 0..wide { if at + k >= side && at + k - side < x.len() { sum += x[at + k - side] * w[k]; there += w[k] } }
+        out.push(if there != 0.0 { sum / there } else { 0.0 })
     }
     out
 }
