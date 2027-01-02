@@ -10,9 +10,16 @@ pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ears.tensors.Wron
     std.compress.gzip.decompress(b, 256 << 20) catch { _ => fail ears.tensors.Wrong { why: "$path: not a gzip file" } }
 }
 
+/// The same, sooner when it is large.
+pub fn read_together(path: str) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    if !path.ends_with(".gz") { return read(path)? }
+    let b = std.sys.Fs.read(path) catch { _ => fail ears.tensors.Wrong { why: "$path: cannot be read" } }
+    if ears.gz.open(b, 256 << 20) is .Some(all) { all } else { read(path)? }
+}
+
 /// The recognizer in file `asr`, and the voice detector.
 pub fn models(asr: str, vad: [u8]) -> ears.session.Models needs { std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
-    let b = read(asr)?
+    let b = read_together(asr)?
     let m = ears.model.Model.load(b) catch { e => fail ears.tensors.Wrong { why: "$asr: ${e.why}" } }
     // macOS keeps the memory of the file, as large as the model, unless it is asked for
     let _ = std.mem.trim_heap()

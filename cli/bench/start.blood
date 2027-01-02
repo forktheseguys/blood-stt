@@ -1,0 +1,22 @@
+//! Where the time goes before the first sound is heard: `start <recognizer> <voice detector>`. In ms, five times.
+namespace bench.start
+
+fn ms(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 1) }
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ears.tensors.Wrong } {
+    let a = std.os.args()
+    provide { std.tasks.PoolTasks, ears.par.Few(4) } {
+        for _ in 0..5 {
+            let t = std.sys.Clock.now()
+            let v = ears.voice.read(a[1])?
+            let t1 = std.sys.Clock.now()
+            let b = ears.voice.read_together(a[0])?
+            let t2 = std.sys.Clock.now()
+            let m = ears.model.Model.load(b)?
+            let t3 = std.sys.Clock.now()
+            let vad = ears.vad.Vad.from_onnx(v)?
+            let t4 = std.sys.Clock.now()
+            std.sys.Stdio.eprintln("voice detector unpacked ${ms(t1 - t)}, model unpacked ${ms(t2 - t1)}, model ${ms(t3 - t2)}, voice detector ${ms(t4 - t3)} (${m.langs.len()} languages, ${vad.convs.len()})")
+        }
+    }
+}

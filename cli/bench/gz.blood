@@ -1,0 +1,17 @@
+//! How long opening a gzip file takes, by the standard library and by several threads: `gz <file>...`.
+namespace bench.gz
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for path in std.os.args() {
+        let b = std.sys.Fs.read(path)?
+        for w in [1u64, 2, 4, 8] { for _ in 0..3 {
+            let t = std.sys.Clock.now()
+            let one = std.compress.gzip.decompress(b, 256 << 20) catch { _ => Vec.new<u8>() }
+            let t1 = std.sys.Clock.now()
+            let many = provide { std.tasks.PoolTasks, ears.par.Few(w) } { ears.gz.open(b, 256 << 20) }
+            let t2 = std.sys.Clock.now()
+            let same = if many is .Some(m) { if m == one { "the same" } else { "NOT the same" } } else { "left to the other" }
+            std.sys.Stdio.eprintln("$path, $w: ${std.text.fmt_f64_fixed((t1 - t).to_f64() / 1000000.0, 1)} and ${std.text.fmt_f64_fixed((t2 - t1).to_f64() / 1000000.0, 1)} ms, $same")
+        } }
+    }
+}

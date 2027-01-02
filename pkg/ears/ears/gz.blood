@@ -1,0 +1,349 @@
+//! Large gzip files, opened by several threads at once. What is inside is cut in blocks that each have their own codes,
+//! but nothing says where they start: they are looked for, and what comes before a part is filled in once it is known.
+//! Whatever is not as expected is left to the one of the standard library.
+namespace ears.gz
+
+/// The bytes a thread is not worth waking for.
+const SMALL: u64 = 4 << 20
+/// The bits that find most codes at once.
+const FAST: u64 = 11
+const WINDOW: u64 = 32768
+const ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+const LONG: [u64; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LONG_BITS: [u64; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const FAR: [u64; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const FAR_BITS: [u64; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+/// The bytes in the gzip file `b`, `most` at most. None: it is no such file, or not one of these.
+pub fn open(b: [u8], most: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let n = b.len()
+    let w = std.num.min(std.tasks.Tasks.width(), 16)
+    if w < 2 || n < SMALL || b[0] != 31 || b[1] != 139 || b[2] != 8 || b[3] > 31 { return .None }
+    let at = after_names(b)?
+    let size = std.bytes.load_u32_le(b, n - 4).to_u64()
+    if size > most { return .None }
+    // where the parts start: more of them than threads, since some cores are slower
+    let body = b[at..n - 8]
+    let parts = 3 * w
+    let near: Vec<u64> = []
+    for i in 1..parts { near.push(body.len() * 8 / parts * i) }
+    let found = std.tasks.par_map_dynamic(near, 1) { from => block_after(body, from, from + 8 * 300000) }
+    let spans: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for f in found {
+        if f is .Some(to) { if to > from { spans.push((from, to)); from = to } }
+    }
+    spans.push((from, 1 << 62))
+    let got = std.tasks.par_map_dynamic(spans, 1) { s => part(body, s.0, s.1) }
+    let starts: Vec<u64> = []
+    let all: u64 = 0
+    for p in got {
+        if !p.good { return .None }
+        starts.push(all)
+        all += p.n
+    }
+    if all != size { return .None }
+    let out = Vec.filled<u8>(all, 0)
+    let step = (all + parts - 1) / parts
+    std.tasks.par_for_chunks_mut(mut out, step, { c: u64, mut o: [u8] => {
+        let (a, z) = (c * step, c * step + o.len())
+        for i in 0..got.len() {
+            let (s, e) = (std.num.max(starts[i], a), std.num.min(starts[i] + got[i].n, z))
+            if s < e { put(mut o[s - a..e - a], got[i].out[s - starts[i]..e - starts[i]]) }
+        }
+    } })
+    for i in 0..got.len() {
+        for l in got[i].late {
+            let to = starts[i] + l.at.to_u64()
+            let back = l.back.to_u64() + 1
+            if back > to { return .None }
+            for j in to..to + l.n.to_u64() { out[j] = out[j - back] }
+        }
+    }
+    if std.hash.crc32(out) != std.bytes.load_u32_le(b, n - 8) { return .None }
+    .Some(out)
+}
+
+fn put(mut to: [u8], from: [u8]) { for i in 0..std.num.min(to.len(), from.len()) { to[i] = from[i] } }
+
+/// Where what is packed starts, after the name and the rest.
+fn after_names(b: [u8]) -> Option<u64> {
+    let at: u64 = 10
+    if b[3] & 4 != 0 { at += 2 + std.bytes.load_u16_le(b, at).to_u64() }
+    for bit in [8u8, 16] { if b[3] & bit != 0 {
+        while at < b.len() && b[at] != 0 { at += 1 }
+        at += 1
+    } }
+    if b[3] & 2 != 0 { at += 2 }
+    if at + 100 > b.len() { .None } else { .Some(at) }
+}
+
+/// Bits from `at` on, 57 of them at least; zeros past the end.
+@inline
+fn bits(b: [u8], at: u64) -> u64 {
+    let i = at / 8
+    if i + 8 <= b.len() { return std.bytes.load_u64_le(b, i) >> (at % 8) }
+    let v: u64 = 0
+    for k in i..b.len() { v |= b[k].to_u64() << (8 * (k - i)) }
+    v >> (at % 8)
+}
+
+/// What finds a code: for the `FAST` next bits, 16 times what it stands for and its length, 0 when it is longer; then
+/// how many codes there are of each length, and what they stand for in order.
+struct Codes { fast: [u16; 2048], count: [u16; 16], order: [u16; 288] }
+
+fn Codes.new() -> Codes { Codes { fast: [0; 2048], count: [0; 16], order: [0; 288] } }
+
+/// The codes of these lengths. False when they are not those of a file: too many, or too few (but for a single one).
+fn Codes.fill(mut c: Codes, long: [u8]) -> bool {
+    c.count = [0; 16]
+    for l in long { c.count[l.to_u64()] += 1 }
+    c.count[0] = 0
+    let left: u64 = 1
+    let starts: [u64; 16] = [0; 16]
+    let next: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    let codes: u64 = 0
+    for l in 1u64..16 {
+        let k = c.count[l].to_u64()
+        left *= 2
+        if k > left { return false }
+        left -= k
+        code = (code + c.count[l - 1].to_u64()) * 2
+        next[l] = code
+        starts[l] = codes
+        codes += k
+    }
+    if left > 0 && codes > 1 { return false }
+    c.fast = [0; 2048]
+    for s in 0..long.len() {
+        let l = long[s].to_u64()
+        if l == 0 { continue }
+        c.order[starts[l]] = s.to_u16()
+        starts[l] += 1
+        let v = next[l]
+        next[l] += 1
+        if l > FAST { continue }
+        // the first bit of a code comes first
+        let r: u64 = 0
+        for i in 0..l { r |= (v >> i & 1) << (l - 1 - i) }
+        while r < 2048 { c.fast[r] = (s * 16 + l).to_u16(); r += 1 << l }
+    }
+    true
+}
+
+/// A code longer than `FAST` bits: 16 times what it stands for and its length, 0 for none.
+fn Codes.slow(c: Codes, v: u64) -> u64 {
+    let (code, first, at): (u64, u64, u64) = (0, 0, 0)
+    for l in 1u64..16 {
+        code |= v >> (l - 1) & 1
+        let k = c.count[l].to_u64()
+        if code < first + k { return c.order[at + code - first].to_u64() * 16 + l }
+        at += k
+        first = (first + k) * 2
+        code *= 2
+    }
+    0
+}
+
+/// The codes of the block whose lengths start at bit `at`, and where they end; 0 when it cannot be one.
+fn lengths(b: [u8], at: u64, mut own: Codes, mut words: Codes, mut far: Codes) -> u64 {
+    let v = bits(b, at)
+    let (a, d, k) = ((v & 31) + 257, (v >> 5 & 31) + 1, (v >> 10 & 15) + 4)
+    if a > 286 || d > 30 { return 0 }
+    let at = at + 14
+    let some: [u8; 19] = [0; 19]
+    let v = bits(b, at)
+    // most places where no block starts stop here
+    let sum: u64 = 0
+    for i in 0..k {
+        let l = v >> (3 * i) & 7
+        some[ORDER[i]] = l.to_u8()
+        if l > 0 { sum += 128 >> l }
+    }
+    if sum != 128 { return 0 }
+    at += 3 * k
+    if !own.fill(some) { return 0 }
+    let long: [u8; 320] = [0; 320]
+    let i: u64 = 0
+    while i < a + d {
+        let v = bits(b, at)
+        let e = own.fast[v & 2047].to_u64()
+        if e == 0 { return 0 }
+        let (s, l) = (e / 16, e % 16)
+        at += l
+        if s < 16 { long[i] = s.to_u8(); i += 1; continue }
+        let v = v >> l
+        let (n, used) = if s == 16 { (3 + (v & 3), 2u64) } else if s == 17 { (3 + (v & 7), 3u64) } else { (11 + (v & 127), 7u64) }
+        at += used
+        if i + n > a + d || (s == 16 && i == 0) { return 0 }
+        let w = if s == 16 { long[i - 1] } else { 0u8 }
+        for _ in 0..n { long[i] = w; i += 1 }
+    }
+    if long[256] == 0 || !words.fill(long[..a]) || !far.fill(long[a..a + d]) { return 0 }
+    at
+}
+
+/// The first block with codes of its own that starts from bit `from` on, before `to`.
+fn block_after(b: [u8], from: u64, to: u64) -> Option<u64> {
+    let (own, words, far) = (Codes.new(), Codes.new(), Codes.new())
+    for at in from..std.num.min(to, b.len() * 8) {
+        // not the last one, codes of its own, no more of them than there can be
+        let v = bits(b, at)
+        if v & 7 != 4 || v >> 3 & 31 > 29 || v >> 8 & 31 > 29 { continue }
+        let start = lengths(b, at + 3, mut own, mut words, mut far)
+        if start == 0 { continue }
+        // it has to end well, and another has to follow
+        let p = Part { out: Vec.new(), n: 0, late: Vec.new(), known: 1 << 40, good: false }
+        let end = p.block(b, start, words, far)
+        if end > 0 && bits(b, end) >> 1 & 3 != 3 { return .Some(at) }
+    }
+    .None
+}
+
+/// What is taken from before this part, or from what was: filled in later. `back`: one less than how far.
+@derive(Copy)
+struct Late { at: u32, n: u16, back: u16 }
+
+/// `known`: everything from there on is.
+struct Part { out: Vec<u8>, n: u64, late: Vec<Late>, known: u64, good: bool }
+
+/// The blocks from bit `from` to `to`, where one must start, or to the last one.
+fn part(b: [u8], from: u64, to: u64) -> Part {
+    let p = Part { out: Vec.new(), n: 0, late: Vec.new(), known: 0, good: false }
+    let (own, words, far) = (Codes.new(), Codes.new(), Codes.new())
+    p.out = Vec.filled<u8>(std.num.min(to - from, b.len() * 8 - from) / 8 * 5 / 4 + 300000, 0)
+    let at = from
+    loop {
+        if at == to { p.good = true; return p }
+        if at > to || at + 10 > b.len() * 8 { return p }
+        let v = bits(b, at)
+        match v >> 1 & 3 {
+            0 => {
+                let i = (at + 3 + 7) / 8
+                if i + 4 > b.len() { return p }
+                let n = std.bytes.load_u16_le(b, i).to_u64()
+                if n + std.bytes.load_u16_le(b, i + 2).to_u64() != 65535 || i + 4 + n > b.len() { return p }
+                p.room(n)
+                put(mut p.out[p.n..p.n + n], b[i + 4..i + 4 + n])
+                p.n += n
+                at = (i + 4 + n) * 8
+            }
+            1 => {
+                let long: [u8; 288] = [8; 288]
+                for i in 144u64..256 { long[i] = 9 }
+                for i in 256u64..280 { long[i] = 7 }
+                let back: [u8; 32] = [5; 32]
+                if !words.fill(long) || !far.fill(back) { return p }
+                at = p.block(b, at + 3, words, far)
+            }
+            2 => {
+                at = lengths(b, at + 3, mut own, mut words, mut far)
+                if at == 0 { return p }
+                at = p.block(b, at, words, far)
+            }
+            _ => { return p }
+        }
+        if at == 0 { return p }
+        // the last one
+        if v & 1 == 1 { p.good = to == 1 << 62 && (at + 7) / 8 == b.len(); return p }
+    }
+}
+
+/// Room for `n` more bytes.
+fn Part.room(mut p: Part, n: u64) { if p.n + n > p.out.len() { p.out.resize_u8(p.n + n + p.out.len() / 2, 0) } }
+
+/// One block, from its first code on: where it ends, 0 when something is wrong.
+fn Part.block(mut p: Part, b: [u8], from: u64, words: Codes, far: Codes) -> u64 {
+    let at = from
+    let end = b.len() * 8
+    loop {
+        if at > end { return 0 }
+        p.room(4096)
+        let n = p.n
+        let stop = n + 4096 - 300
+        while n < stop {
+            let v = bits(b, at)
+            // three short codes at once, most of the time
+            let e = words.fast[v & 2047].to_u64()
+            if e == 0 { e = words.slow(v); if e == 0 { return 0 } }
+            let l = e & 15
+            if e < 4096 {
+                p.out[n] = (e >> 4).to_u8()
+                n += 1
+                at += l
+                let v = v >> l
+                let e = words.fast[v & 2047].to_u64()
+                if e == 0 || e >= 4096 { continue }
+                let l = e & 15
+                p.out[n] = (e >> 4).to_u8()
+                n += 1
+                at += l
+                let v = v >> l
+                let e = words.fast[v & 2047].to_u64()
+                if e == 0 || e >= 4096 { continue }
+                let l = e & 15
+                p.out[n] = (e >> 4).to_u8()
+                n += 1
+                at += l
+                let v = v >> l
+                let e = words.fast[v & 2047].to_u64()
+                if e == 0 || e >= 4096 { continue }
+                p.out[n] = (e >> 4).to_u8()
+                n += 1
+                at += e & 15
+                continue
+            }
+            at += l
+            let s = e >> 4
+            if s == 256 { p.n = n; return if at > end { 0 } else { at } }
+            let k = s - 257
+            if k >= 29 { return 0 }
+            let v = v >> l
+            let long = LONG[k] + (v & ((1 << LONG_BITS[k]) - 1))
+            at += LONG_BITS[k]
+            let v = v >> LONG_BITS[k]
+            let e = far.fast[v & 2047].to_u64()
+            if e == 0 { e = far.slow(v); if e == 0 { return 0 } }
+            let (k, l) = (e >> 4, e & 15)
+            if k >= 30 { return 0 }
+            let back = FAR[k] + (v >> l & ((1 << FAR_BITS[k]) - 1))
+            at += l + FAR_BITS[k]
+            if back > n || n - back < p.known {
+                if p.known < 1 << 40 {
+                    p.late.push(Late { at: n.to_u32(), n: long.to_u16(), back: (back - 1).to_u16() })
+                    p.known = n + long
+                }
+            } else { for j in n..n + long { p.out[j] = p.out[j - back] } }
+            n += long
+        }
+        p.n = n
+    }
+}
+
+test "a large gzip file is opened the same by several threads, and one that is spoilt is not" {
+    let x = Vec.with_capacity<u8>(7000000)
+    let seed: u64 = 1
+    while x.len() < 7000000 {
+        seed = (seed * 48271) % 2147483647
+        // mostly bytes that say nothing of one another, some that were there before, near and far
+        if seed % 997 == 0 && x.len() > 40000 {
+            let back = 1 + seed / 997 % 32000
+            for _ in 0..3 + seed % 300 { x.push(x[x.len() - back]) }
+        } else { x.push((seed / 7 % 16 * (seed / 131 % 13)).to_u8()) }
+    }
+    let b = std.compress.gzip.compress(x)
+    assert b.len() > SMALL
+    provide { std.tasks.PoolTasks, ears.par.Few(4) } {
+        let .Some(y) = open(b, 1 << 30) else { assert false; return }
+        assert y == x
+        assert open(b, 6000000) is .None
+        assert open(b[..b.len() - 1], 1 << 30) is .None
+        for i in 1u64..9 {
+            let c = b.clone()
+            let at = b.len() / 9 * i
+            c[at] = c[at] ^ (1 << (i % 8).to_u8())
+            assert open(c, 1 << 30) is .None
+        }
+    }
+}
