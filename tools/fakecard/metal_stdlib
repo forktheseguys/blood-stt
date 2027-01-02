@@ -17,6 +17,7 @@ struct uint3 { uint x, y, z; };
 extern thread_local uint lane_now, group_now;
 void pause_here();
 float gathered(float v, bool sum);
+float swapped(float v, uint by);
 namespace metal {
 using std::min; using std::max;
 inline float exp(float x) { return expf(x); }
@@ -26,6 +27,7 @@ namespace mem_flags { const int mem_threadgroup = 1, mem_none = 0; }
 inline void threadgroup_barrier(int) { pause_here(); }
 inline float simd_sum(float v) { return gathered(v, true); }
 inline float simd_max(float v) { return gathered(v, false); }
+inline float simd_shuffle_xor(float v, uint by) { return swapped(v, by); }
 template <typename T> struct eight { T m[64]; };
 typedef eight<float> simdgroup_float8x8;
 typedef eight<half> simdgroup_half8x8;

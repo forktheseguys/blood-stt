@@ -23,7 +23,7 @@ kernel void few_whole(ARGS) { few<Whole>(p, a, b, c, s, g, i); }
 kernel void piece_whole(ARGS) { piece<Whole>(p, a, b, c, s, g, i); }
 #define KS(n) K(product_##n, 32, true), K(few_##n, 32, true), K(piece_##n, 256, false)
 static const Known known[] = { K(product_floats, 32, true), K(norm, 32, true), K(sized, 32, true), K(turn, 32, true), K(share, 32, true), K(apart, 32, true), K(swish, 256, false), K(add, 256, false), K(gate, 256, false),
-    K(along, 256, false), K(first, 256, false), K(second, 256, false), K(turned, 256, false), K(spread, 256, false), K(heed, 32, true), KS(bytes), KS(fours), KS(fives), KS(sixes), KS(halves), KS(whole), KS(old_fours),
+    K(along, 256, false), K(first, 256, false), K(second, 256, false), K(turned, 256, false), K(spread, 256, false), K(flow_slim, 32, true), K(flow_wide, 32, true), KS(bytes), KS(fours), KS(fives), KS(sixes), KS(halves), KS(whole), KS(old_fours),
     KS(tilted_fours), KS(old_fives), KS(tilted_fives), K(lay, 256, false), K(look_back, 256, true), K(look_sound, 256, true), K(look_back_wide, 256, true), K(look_sound_wide, 256, true), K(squeeze, 32, true),
     K(pick, 256, true), K(taken, 32, true) };
 
@@ -59,6 +59,12 @@ float gathered(float v, bool sum) {
     float o = now.met[t][i / 32 * 32];
     for (uint j = 1; j < 32; j++) { const float x = now.met[t][i / 32 * 32 + j]; o = sum ? o + x : std::max(o, x); }
     return o;
+}
+float swapped(float v, uint by) {
+    const uint i = lane_now, t = now.times[i]++ % 2;
+    now.met[t][i] = v;
+    next();
+    return now.met[t][i ^ by];
 }
 static void body() {
     const Group& w = now.w;
